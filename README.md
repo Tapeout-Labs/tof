@@ -75,4 +75,5 @@ Full format specification: [docs.tapeoutlabs.com](https://docs.tapeoutlabs.com)
 ## Authors
 
 - [Justin](https://github.com/Justin-Meme-Sometimes)
-- [Ayo](https://github.com/StandardPropaganda)
+- [Ayo](https://github.com/elcruzo)
+- [Darin](https://github.com/StandardPropaganda)
