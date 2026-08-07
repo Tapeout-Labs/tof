@@ -575,9 +575,10 @@ def test_example_file_parses():
     doc = parse_tapeout(EXAMPLE_FILE.read_text())
     assert doc.subject_kind == "ip"
     assert doc.ip is not None
-    assert len(doc.ip.registers) == 5
+    assert len(doc.ip.registers) == 7
     assert len(doc.findings) == 5
     assert len(doc.binds) == 3
+    assert len(doc.ip.bus_interfaces) == 2
 
 
 def test_comments_and_blank_lines_ignored():
@@ -611,3 +612,229 @@ def test_multiple_sources_on_finding():
     assert doc.findings[0].sources[0].artifact == "a.sv"
     assert doc.findings[0].sources[1].artifact == "b.sv"
     assert doc.findings[0].sources[1].line == 2
+
+
+# ---------------------------------------------------------------------------
+# Bus interface tests
+# ---------------------------------------------------------------------------
+
+
+def test_bus_interface_roundtrip():
+    """Bus interface with protocol, direction, base, and size survives round-trip."""
+    from tof.models import BusDirection, BusInterface
+
+    snap = IpSnapshot(
+        name="periph",
+        bus_interfaces=[
+            BusInterface(name="axi_s", protocol="axi4_lite", direction=BusDirection.SLAVE, base=0x40001000, size=0x1000, source=_prov()),
+            BusInterface(name="apb_m", protocol="apb", direction=BusDirection.MASTER, source=_prov()),
+        ],
+        ports=[
+            Port(name="awaddr", direction=PortDirection.INPUT, width=12, bus="axi_s", source=_prov()),
+            Port(name="awvalid", direction=PortDirection.INPUT, width=1, bus="axi_s", source=_prov()),
+            Port(name="awready", direction=PortDirection.OUTPUT, width=1, bus="axi_s", source=_prov()),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    assert len(doc.ip.bus_interfaces) == 2
+    by_name = {b.name: b for b in doc.ip.bus_interfaces}
+    assert by_name["axi_s"].protocol == "axi4_lite"
+    assert by_name["axi_s"].direction == BusDirection.SLAVE
+    assert by_name["axi_s"].base == 0x40001000
+    assert by_name["axi_s"].size == 0x1000
+    assert by_name["apb_m"].protocol == "apb"
+    assert by_name["apb_m"].direction == BusDirection.MASTER
+    assert by_name["apb_m"].base is None
+    assert by_name["apb_m"].size is None
+    # ports carry bus ref
+    ports = {p.name: p for p in doc.ip.ports}
+    assert ports["awaddr"].bus == "axi_s"
+    assert ports["awvalid"].bus == "axi_s"
+
+
+def test_bus_interface_parse_inline():
+    """Parse bus interface from raw text."""
+    text = """\
+tapeout 1
+ip dma
+
+bus axi_s protocol axi4_lite slave base 0x40001000 size 0x1000
+port awaddr input [11:0] bus axi_s
+port awvalid input bus axi_s
+"""
+    doc = parse_tapeout(text)
+    assert len(doc.ip.bus_interfaces) == 1
+    assert doc.ip.bus_interfaces[0].name == "axi_s"
+    assert doc.ip.ports[0].bus == "axi_s"
+    assert doc.ip.ports[1].bus == "axi_s"
+
+
+def test_bus_in_soc_raises():
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nsoc s\n\nbus apb_s protocol apb slave\n")
+
+
+# ---------------------------------------------------------------------------
+# Register array tests
+# ---------------------------------------------------------------------------
+
+
+def test_register_array_roundtrip():
+    """Register count and stride survive round-trip."""
+    snap = IpSnapshot(
+        name="dma",
+        registers=[
+            Register(name="TX_DATA", offset=0x100, count=16, stride=4, source=_prov()),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    reg = doc.ip.registers[0]
+    assert reg.name == "TX_DATA"
+    assert reg.offset == 0x100
+    assert reg.count == 16
+    assert reg.stride == 4
+
+
+def test_register_array_parse_inline():
+    text = "tapeout 1\nip dma\n\nregister TX_DATA offset 0x100 count 16 stride 4 reset 0x00000000\n  field DATA [7:0] reset 0x00 sw rw\n"
+    doc = parse_tapeout(text)
+    reg = doc.ip.registers[0]
+    assert reg.count == 16
+    assert reg.stride == 4
+    assert reg.fields[0].name == "DATA"
+
+
+def test_register_without_array_attrs():
+    """Backward compat: registers without count/stride still parse fine."""
+    text = "tapeout 1\nip dma\n\nregister CTRL offset 0x0\n  field EN [0:0] reset 0x0 sw rw\n"
+    doc = parse_tapeout(text)
+    assert doc.ip.registers[0].count is None
+    assert doc.ip.registers[0].stride is None
+
+
+# ---------------------------------------------------------------------------
+# Field enumeration tests
+# ---------------------------------------------------------------------------
+
+
+def test_field_enum_roundtrip():
+    """Field enumerations with values and descriptions survive round-trip."""
+    from tof.models import Enumeration
+
+    snap = IpSnapshot(
+        name="dma",
+        registers=[
+            Register(
+                name="STATUS",
+                offset=0x04,
+                source=_prov(),
+                fields=[
+                    Field(
+                        name="STATE",
+                        lsb=0,
+                        width=4,
+                        reset=0,
+                        sw_access=AccessType.RO,
+                        source=_prov(),
+                        enumerations=[
+                            Enumeration(name="IDLE", value=0x0, description="DMA is idle"),
+                            Enumeration(name="RUNNING", value=0x1, description="Transfer in progress"),
+                            Enumeration(name="DONE", value=0x2, description="Transfer complete"),
+                            Enumeration(name="ERROR", value=0x3, description="Error occurred"),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    field = doc.ip.registers[0].fields[0]
+    assert field.name == "STATE"
+    assert len(field.enumerations) == 4
+    by_name = {e.name: e for e in field.enumerations}
+    assert by_name["IDLE"].value == 0
+    assert by_name["IDLE"].description == "DMA is idle"
+    assert by_name["RUNNING"].value == 1
+    assert by_name["ERROR"].value == 3
+    assert by_name["ERROR"].description == "Error occurred"
+
+
+def test_field_enum_parse_inline():
+    text = """\
+tapeout 1
+ip dma
+
+register STATUS offset 0x04
+  field STATE [3:0] reset 0x0 sw r
+    enum IDLE 0x0 "DMA is idle"
+    enum RUNNING 0x1 "Transfer in progress"
+    enum DONE 0x2
+"""
+    doc = parse_tapeout(text)
+    field = doc.ip.registers[0].fields[0]
+    assert len(field.enumerations) == 3
+    assert field.enumerations[0].name == "IDLE"
+    assert field.enumerations[0].description == "DMA is idle"
+    assert field.enumerations[2].name == "DONE"
+    assert field.enumerations[2].description is None
+
+
+def test_enum_without_field_raises():
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\n    enum FOO 0x0\n")
+
+
+def test_field_enum_canonical_fixed_point():
+    """Enum round-trip is a fixed point."""
+    from tof.models import Enumeration
+
+    snap = IpSnapshot(
+        name="dma",
+        registers=[
+            Register(
+                name="CTRL",
+                offset=0x0,
+                source=_prov(),
+                fields=[
+                    Field(
+                        name="MODE",
+                        lsb=0,
+                        width=2,
+                        reset=0,
+                        sw_access=AccessType.RW,
+                        source=_prov(),
+                        enumerations=[
+                            Enumeration(name="OFF", value=0x0, description="Disabled"),
+                            Enumeration(name="ON", value=0x1),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+    c1 = emit_document(parse_tapeout(emit_ip(snap)))
+    c2 = emit_document(parse_tapeout(c1))
+    assert c1 == c2
+
+
+# ---------------------------------------------------------------------------
+# Backward compatibility
+# ---------------------------------------------------------------------------
+
+
+def test_existing_example_still_parses():
+    """The original example without new features parses correctly (backward compat)."""
+    if not EXAMPLE_FILE.exists():
+        pytest.skip("example file not present")
+    doc = parse_tapeout(EXAMPLE_FILE.read_text())
+    assert doc.subject_kind == "ip"
+    assert doc.ip is not None
+    # new fields default to None/empty for registers without array attrs
+    for reg in doc.ip.registers:
+        for field in reg.fields:
+            # enumerations is always a list (possibly non-empty for the new example)
+            assert isinstance(field.enumerations, list)
+    for port in doc.ip.ports:
+        # bus is either set or None
+        assert port.bus is None or isinstance(port.bus, str)
+    assert isinstance(doc.ip.bus_interfaces, list)

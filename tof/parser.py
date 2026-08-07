@@ -15,8 +15,11 @@ from tof.models import (
     AssertionRef,
     Bind,
     BindTrust,
+    BusDirection,
+    BusInterface,
     Clock,
     ConnectionStyle,
+    Enumeration,
     Field,
     Finding,
     FindingSeverity,
@@ -231,28 +234,42 @@ class TofParser:
             soc = SocSnapshot()
 
         last_register: Register | None = None
+        last_field: Field | None = None
         for idx in range(start_idx, len(self._lines)):
             raw = self._lines[idx]
             line_no = idx + 1
             if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
 
+            # enum lines: 4 spaces indent (under a field)
+            enum_indented = raw.startswith("    ") and not raw.startswith("     ")
             indented = raw.startswith("  ") and not raw.startswith("   ")
             body_tokens, sources = _split_source(_lex(line_no, raw.strip()))
             if not body_tokens:
                 continue
             keyword = body_tokens[0]
 
+            if keyword == "enum":
+                if last_field is None:
+                    raise TofParseError(line_no, "enum statement without a preceding field")
+                if not enum_indented:
+                    raise TofParseError(line_no, "enum statement must be indented four spaces")
+                last_field.enumerations.append(self._parse_enum(line_no, body_tokens, sources))
+                continue
+
             if keyword == "field":
                 if last_register is None:
                     raise TofParseError(line_no, "field statement without a preceding register")
                 if not indented:
                     raise TofParseError(line_no, "field statement must be indented two spaces")
-                last_register.fields.append(self._parse_field(line_no, body_tokens, sources))
+                field = self._parse_field(line_no, body_tokens, sources)
+                last_register.fields.append(field)
+                last_field = field
                 continue
 
-            # Any non-field statement ends the current register's field block.
+            # Any non-field/non-enum statement ends the current register's field block.
             last_register = None
+            last_field = None
             handler = self._dispatch(keyword)
             if handler is None:
                 raise TofParseError(line_no, f"unknown statement '{keyword}'")
@@ -332,6 +349,7 @@ class TofParser:
     def _dispatch(self, keyword: str):
         return {
             "module": self._parse_module,
+            "bus": self._parse_bus,
             "port": self._parse_port,
             "register": self._parse_register,
             "interrupt": self._parse_interrupt,
@@ -361,6 +379,31 @@ class TofParser:
         # Purely informational counts — authoritative facts are individual statements.
         return None
 
+    def _parse_bus(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("bus")
+        name = _unquote(t.next())
+        t.expect("protocol")
+        protocol = _unquote(t.next())
+        direction = BusDirection(t.next())
+        base = None
+        size = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "base":
+                base = _parse_hex(line_no, t.next())
+            elif attr == "size":
+                size = _parse_hex(line_no, t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected bus attribute '{attr}'")
+        if ip is None:
+            raise TofParseError(line_no, "bus statement is only valid in an ip document")
+        ip.bus_interfaces.append(
+            BusInterface(name=name, protocol=protocol, direction=direction, base=base, size=size, source=self._prov(sources))
+        )
+        return None
+
     def _parse_port(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
         t.tokens = tokens
@@ -369,6 +412,7 @@ class TofParser:
         direction = PortDirection(t.next())
         width = 1
         width_unresolved = False
+        bus = None
         while t.peek() is not None:
             tok = t.next()
             if tok.startswith("[") and tok.endswith("]") and ":" in tok:
@@ -376,6 +420,8 @@ class TofParser:
                 width = lsb + w  # [msb:0] -> width msb+1
             elif tok == "unresolved":
                 width_unresolved = True
+            elif tok == "bus":
+                bus = _unquote(t.next())
             else:
                 raise TofParseError(line_no, f"unexpected port attribute '{tok}'")
         port = Port(
@@ -383,6 +429,7 @@ class TofParser:
             direction=direction,
             width=width,
             width_unresolved=width_unresolved,
+            bus=bus,
             source=self._prov(sources),
         )
         (ip.ports if ip is not None else soc.wrapper_ports).append(port)
@@ -397,6 +444,8 @@ class TofParser:
         width = 32
         block_path = None
         owner = None
+        count = None
+        stride = None
         while t.peek() is not None:
             attr = t.next()
             if attr == "offset":
@@ -405,6 +454,10 @@ class TofParser:
                 width = _parse_int(line_no, t.next())
             elif attr == "reset":
                 _parse_hex(line_no, t.next())  # composed word; recomputed from fields
+            elif attr == "count":
+                count = _parse_int(line_no, t.next())
+            elif attr == "stride":
+                stride = _parse_int(line_no, t.next())
             elif attr == "block":
                 block_path = _unquote(t.next())
             elif attr == "owner":
@@ -419,6 +472,8 @@ class TofParser:
             width=width,
             block_path=block_path,
             owner=owner,
+            count=count,
+            stride=stride,
             source=self._prov(sources),
         )
         (ip.registers if ip is not None else soc.registers).append(reg)
@@ -451,6 +506,26 @@ class TofParser:
             sw_access=sw,
             hw_access=hw,
             source=self._prov(sources),
+        )
+
+    def _parse_enum(self, line_no, tokens, sources) -> Enumeration:
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("enum")
+        name = _unquote(t.next())
+        value = _parse_hex(line_no, t.next())
+        description = None
+        if t.peek() is not None:
+            desc_tok = t.next()
+            if _is_quoted(desc_tok):
+                description = _unquote(desc_tok)
+            else:
+                raise TofParseError(line_no, f"unexpected enum attribute '{desc_tok}'")
+        return Enumeration(
+            name=name,
+            value=value,
+            description=description,
+            source=self._prov(sources) if sources else None,
         )
 
     def _access(self, line_no: int, token: str) -> AccessType:

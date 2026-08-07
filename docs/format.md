@@ -66,24 +66,39 @@ Multiple `@` annotations may trail a finding statement.
 
 ### IP Interface Facts
 
+#### bus
+
+```
+bus <name> protocol <protocol> <slave|master|system> [base <hex>] [size <hex>] [@ source]
+```
+
+Declares a named bus interface. Protocol is a free-form identifier (`axi4_lite`, `apb`, `ahb`, etc).
+Direction indicates the IP's role: `slave` (responds to requests), `master` (initiates requests),
+or `system` (clock/reset infrastructure). Base and size are the address window for slave interfaces.
+Ports belonging to this bus reference it via the `bus` attribute.
+
 #### port
 
 ```
-port <name> <direction> [<bitrange>] [unresolved] [@ source]
+port <name> <direction> [<bitrange>] [bus <bus_name>] [unresolved] [@ source]
 ```
 
 Direction is one of: `input`, `output`, `inout`.
 Bitrange gives the vector width (omitted for single-bit ports).
+`bus` names which bus interface this port belongs to (must match a declared `bus` statement).
 `unresolved` marks ports whose width could not be statically evaluated.
 
 #### register
 
 ```
-register <name> offset <hex> [width <int>] [reset <hex>] [block <name>] [owner <name>] [@ source]
+register <name> offset <hex> [width <int>] [reset <hex>] [count <int>] [stride <int>] [block <name>] [owner <name>] [@ source]
 ```
 
 Width defaults to 32. The reset value is the composed word (recomputed from fields).
 Block gives the address-block path for qualified naming.
+`count` and `stride` represent register arrays (multiregisters): `count` is the number of
+elements, `stride` is the byte distance between consecutive elements. For example,
+`count 16 stride 4` means elements at offset+0, offset+4, ..., offset+60.
 
 #### field
 
@@ -93,6 +108,26 @@ Block gives the address-block path for qualified naming.
 
 Must be indented exactly two spaces and must follow a `register` statement.
 Access is one of: `rw`, `r`, `w`, `rw1c`, `rw1s`, `rw0c`, `na`.
+
+#### enum
+
+```
+    enum <name> <hex_value> ["description"] [@ source]
+```
+
+Must be indented exactly four spaces and must follow a `field` statement.
+Declares a named value within the field (state machine states, mode selectors, etc).
+The description is an optional quoted string explaining the value's meaning.
+
+Example:
+```
+register STATUS offset 0x04
+  field STATE [3:0] reset 0x0 sw r
+    enum IDLE 0x0 "DMA is idle"
+    enum RUNNING 0x1 "Transfer in progress"
+    enum DONE 0x2 "Transfer complete"
+    enum ERROR 0x3 "Error occurred"
+```
 
 #### interrupt
 

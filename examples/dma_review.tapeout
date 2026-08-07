@@ -6,12 +6,16 @@ ip dma_engine revision v2.0 top dma_top
 
 module dma_top ports 8 registers 5 interrupts 2
 
+# bus interfaces — ports grouped by protocol
+bus axi_s protocol axi4_lite slave base 0x40000000 size 0x1000
+bus cfg_apb protocol apb slave base 0x40002000 size 0x0100
+
 port clk_i input @ rtl/dma_top.sv:3
 port rst_ni input @ rtl/dma_top.sv:4
-port src_addr_o output [31:0] @ rtl/dma_top.sv:7
-port dst_addr_o output [31:0] @ rtl/dma_top.sv:8
-port data_o output [63:0] @ rtl/dma_top.sv:9
-port data_i input [63:0] @ rtl/dma_top.sv:10
+port src_addr_o output [31:0] bus axi_s @ rtl/dma_top.sv:7
+port dst_addr_o output [31:0] bus axi_s @ rtl/dma_top.sv:8
+port data_o output [63:0] bus axi_s @ rtl/dma_top.sv:9
+port data_i input [63:0] bus axi_s @ rtl/dma_top.sv:10
 port completion_irq_o output @ rtl/dma_top.sv:12
 port error_irq_o output @ rtl/dma_top.sv:13
 
@@ -19,6 +23,10 @@ register CONTROL offset 0x00000000 reset 0x00000000 block dma_regs @ dma.rdl:15
   field EN [0:0] reset 0x0 sw rw @ dma.rdl:16
   field START [1:1] reset 0x0 sw rw @ dma.rdl:17
   field MODE [3:2] reset 0x0 sw rw @ dma.rdl:18
+    enum SINGLE 0x0 "Single transfer"
+    enum BURST 0x1 "Burst mode"
+    enum SCATTER 0x2 "Scatter-gather"
+    enum RESERVED 0x3
 register SRC_ADDR offset 0x00000004 reset 0x00000000 block dma_regs @ dma.rdl:22
   field ADDR [31:0] reset 0x00000000 sw rw @ dma.rdl:23
 register DST_ADDR offset 0x00000008 reset 0x00000000 block dma_regs @ dma.rdl:27
@@ -29,6 +37,18 @@ register STATUS offset 0x00000010 reset 0x00000000 block dma_regs @ dma.rdl:37
   field BUSY [0:0] reset 0x0 sw r hw rw @ dma.rdl:38
   field ERROR [1:1] reset 0x0 sw rw1c hw rw @ dma.rdl:39
   field DONE [2:2] reset 0x0 sw r hw rw @ dma.rdl:40
+  field STATE [5:3] reset 0x0 sw r @ dma.rdl:41
+    enum IDLE 0x0 "DMA is idle"
+    enum RUNNING 0x1 "Transfer in progress"
+    enum DONE 0x2 "Transfer complete"
+    enum ERROR 0x3 "Error occurred"
+    enum STALLED 0x4 "Waiting for bus grant"
+
+# register arrays — multireg with count+stride
+register TX_DATA offset 0x00000100 reset 0x00000000 count 16 stride 4 block dma_regs @ dma.rdl:50
+  field DATA [7:0] reset 0x00 sw rw @ dma.rdl:51
+register RX_DATA offset 0x00000200 reset 0x00000000 count 16 stride 4 block dma_regs @ dma.rdl:55
+  field DATA [7:0] reset 0x00 sw r hw rw @ dma.rdl:56
 
 interrupt completion_irq_o dest plic irq 7 @ rtl/dma_top.sv:12
 interrupt error_irq_o dest plic irq 8 @ rtl/dma_top.sv:13

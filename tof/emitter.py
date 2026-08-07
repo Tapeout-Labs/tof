@@ -12,6 +12,7 @@ from tof.models import (
     AccessType,
     Bind,
     BindTrust,
+    BusInterface,
     ConnectionStyle,
     Finding,
     FindingSeverity,
@@ -114,10 +115,17 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
         )
         lines.append("")
 
+    for bus in snapshot.bus_interfaces:
+        lines.append(_emit_bus_interface(bus))
+    if snapshot.bus_interfaces:
+        lines.append("")
+
     for port in snapshot.ports:
         line = f"port {_quote(port.name)} {port.direction.value}"
         if port.width > 1:
             line += f" {_bitrange(0, port.width)}"
+        if port.bus:
+            line += f" bus {_quote(port.bus)}"
         if port.width_unresolved:
             line += " unresolved"
         line += _src(port.source)
@@ -129,6 +137,8 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
         lines.append(_emit_register(reg))
         for field in sorted(reg.fields, key=lambda f: f.lsb):
             lines.append(_emit_field(field))
+            for enum in field.enumerations:
+                lines.append(_emit_enum(enum))
     if snapshot.registers:
         lines.append("")
 
@@ -180,16 +190,39 @@ def _emit_field(field) -> str:
     return fline
 
 
+def _emit_enum(enum) -> str:
+    line = f"    enum {_quote(enum.name)} {_hex(enum.value)}"
+    if enum.description:
+        line += f" {_quote_always(enum.description)}"
+    if enum.source:
+        line += _src(enum.source)
+    return line
+
+
 def _emit_register(reg: Register) -> str:
     line = f"register {_quote(reg.name)} offset {_hex(reg.offset)}"
     if reg.width != 32:
         line += f" width {reg.width}"
     line += f" reset {_hex(reg.reset_word, reg.width)}"
+    if reg.count is not None:
+        line += f" count {reg.count}"
+    if reg.stride is not None:
+        line += f" stride {reg.stride}"
     if reg.block_path:
         line += f" block {_quote(reg.block_path)}"
     if reg.owner:
         line += f" owner {_quote(reg.owner)}"
     line += _src(reg.source)
+    return line
+
+
+def _emit_bus_interface(bus: BusInterface) -> str:
+    line = f"bus {_quote(bus.name)} protocol {_quote(bus.protocol)} {bus.direction.value}"
+    if bus.base is not None:
+        line += f" base {_hex(bus.base)}"
+    if bus.size is not None:
+        line += f" size {_hex(bus.size)}"
+    line += _src(bus.source)
     return line
 
 
@@ -229,6 +262,8 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
         lines.append(_emit_register(reg))
         for field in sorted(reg.fields, key=lambda f: f.lsb):
             lines.append(_emit_field(field))
+            for enum in field.enumerations:
+                lines.append(_emit_enum(enum))
     if snapshot.registers:
         lines.append("")
 

@@ -1,5 +1,5 @@
 [project]
-name = "tof"
+name = "tapeout-tof"
 version = "0.1.0"
 description = "Parser and emitter for the Tapeout Object Format (.tapeout) — a flat-text hardware integration contract"
 readme = "README.md"

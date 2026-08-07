@@ -26,7 +26,7 @@ finding REG-001 confirmed blocking "CONTROL.MODE reset changed" before 0x0 after
 ## Install
 
 ```
-pip install tof
+pip install tapeout-tof
 ```
 
 ## Usage

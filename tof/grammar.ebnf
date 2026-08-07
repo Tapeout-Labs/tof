@@ -45,9 +45,11 @@ ip_stmt        = "ip" , WS , identifier ,
 soc_stmt       = "soc" , [ WS , identifier ] , NL ;
 
 statement      = module_stmt
+               | bus_interface_stmt
                | port_stmt
                | register_stmt
                | field_stmt
+               | enum_stmt
                | interrupt_stmt
                | clock_stmt
                | reset_stmt
@@ -74,8 +76,18 @@ module_stmt    = "module" , WS , identifier ,
                  [ WS , "interrupts" , WS , INTEGER ] ,
                  [ src ] , NL ;
 
+bus_interface_stmt = "bus" , WS , identifier ,
+                 WS , "protocol" , WS , atom ,              (* "axi4_lite", "apb", "ahb", etc *)
+                 WS , bus_direction ,                        (* "slave" | "master" | "system" *)
+                 [ WS , "base" , WS , hex_number ] ,        (* address base for slave *)
+                 [ WS , "size" , WS , hex_number ] ,        (* address range *)
+                 [ src ] , NL ;
+
+bus_direction  = "slave" | "master" | "system" ;
+
 port_stmt      = "port" , WS , identifier , WS , direction ,
                  [ WS , bitrange ] ,                      (* omitted for 1-bit ports *)
+                 [ WS , "bus" , WS , identifier ] ,       (* which bus interface this port belongs to *)
                  [ WS , "unresolved" ] ,                  (* width could not be evaluated *)
                  [ src ] , NL ;
 
@@ -85,6 +97,8 @@ register_stmt  = "register" , WS , identifier ,
                  WS , "offset" , WS , hex_number ,
                  [ WS , "width" , WS , INTEGER ] ,        (* default 32 *)
                  [ WS , "reset" , WS , hex_number ] ,     (* composed reset word *)
+                 [ WS , "count" , WS , INTEGER ] ,        (* array size *)
+                 [ WS , "stride" , WS , INTEGER ] ,       (* bytes between array elements *)
                  [ WS , "block" , WS , dotted_name ] ,
                  [ WS , "owner" , WS , atom ] ,
                  [ src ] , NL ;
@@ -95,6 +109,13 @@ field_stmt     = FIELD_INDENT , "field" , WS , identifier , WS , bitrange ,
                  [ WS , "sw" , WS , access ] ,
                  [ WS , "hw" , WS , access ] ,
                  [ src ] , NL ;
+
+(* enum values appear indented four spaces under their field *)
+enum_stmt      = ENUM_INDENT , "enum" , WS , identifier , WS , hex_number ,
+                 [ WS , quoted_string ] ,                 (* description *)
+                 [ src ] , NL ;
+
+ENUM_INDENT    = "    " ;                                  (* four spaces — under the field's two-space indent *)
 
 access         = "rw1c" | "rw1s" | "rw0c" | "rw" | "r" | "w" | "na" ;
 

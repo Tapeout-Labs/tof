@@ -112,6 +112,7 @@ class Port(BaseModel):
     width_unresolved: bool = False
     interface_type: str | None = None
     modport: str | None = None
+    bus: str | None = None
     source: Provenance
 
     def __hash__(self) -> int:
@@ -123,6 +124,15 @@ class Port(BaseModel):
         return self.name == other.name
 
 
+class Enumeration(BaseModel):
+    """A named value within a register field (state machine state, mode selector, etc)."""
+
+    name: str
+    value: int
+    description: str | None = None
+    source: Provenance | None = None
+
+
 class Field(BaseModel):
     """A register field with bit range and access properties."""
 
@@ -132,6 +142,7 @@ class Field(BaseModel):
     sw_access: AccessType = AccessType.RW
     hw_access: AccessType = AccessType.NA
     reset: int | None = None
+    enumerations: list[Enumeration] = []
     source: Provenance
 
     @property
@@ -146,6 +157,8 @@ class Register(BaseModel):
     offset: int
     width: int = 32
     fields: list[Field] = []
+    count: int | None = None
+    stride: int | None = None
     owner: str | None = None
     block_path: str | None = None
     source: Provenance
@@ -273,6 +286,23 @@ class AddressRegion(BaseModel):
         return self.base + self.size
 
 
+class BusDirection(str, Enum):
+    SLAVE = "slave"
+    MASTER = "master"
+    SYSTEM = "system"
+
+
+class BusInterface(BaseModel):
+    """A named bus interface grouping related ports under a protocol."""
+
+    name: str
+    protocol: str
+    direction: BusDirection
+    base: int | None = None
+    size: int | None = None
+    source: Provenance
+
+
 # ---------------------------------------------------------------------------
 # SoC integration models
 # ---------------------------------------------------------------------------
@@ -330,6 +360,7 @@ class IpSnapshot(BaseModel):
     resets: list[Reset] = []
     parameters: list[Parameter] = []
     instances: list[IpInstance] = []
+    bus_interfaces: list[BusInterface] = []
     sources: list[str] = []
 
     def get_register(self, name: str) -> Register | None:
