@@ -73,7 +73,7 @@ def _src(prov: Provenance | None) -> str:
     return f" @ {_quote(prov.artifact)}"
 
 
-def _emit_scalar(value: int | float | str) -> str:
+def _emit_scalar(value: float | str) -> str:
     """Emit a param/define value so its TYPE survives the round-trip."""
     if isinstance(value, bool):
         return str(int(value))
@@ -432,4 +432,4 @@ def emit_document(doc: TapeoutDocument) -> str:
     return base
 
 
-__all__ = ["emit_ip", "emit_soc", "emit_bind", "emit_finding", "emit_review", "emit_document"]
+__all__ = ["emit_bind", "emit_document", "emit_finding", "emit_ip", "emit_review", "emit_soc"]

@@ -402,7 +402,6 @@ class TofParser:
         ip.bus_interfaces.append(
             BusInterface(name=name, protocol=protocol, direction=direction, base=base, size=size, source=self._prov(sources))
         )
-        return None
 
     def _parse_port(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -433,7 +432,6 @@ class TofParser:
             source=self._prov(sources),
         )
         (ip.ports if ip is not None else soc.wrapper_ports).append(port)
-        return None
 
     def _parse_register(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -558,7 +556,6 @@ class TofParser:
         if ip is None:
             raise TofParseError(line_no, "interrupt statement is only valid in an ip document")
         ip.interrupts.append(irq_obj)
-        return None
 
     def _parse_clock(self, line_no, tokens, sources, ip, soc, binds, findings):
         if len(tokens) < 2:
@@ -569,7 +566,6 @@ class TofParser:
         if ip is None:
             raise TofParseError(line_no, "clock statement is only valid in an ip document")
         ip.clocks.append(Clock(name=name, source=self._prov(sources)))
-        return None
 
     def _parse_reset(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -583,7 +579,6 @@ class TofParser:
             ip.resets.append(reset)
         else:
             soc.wrapper_resets.append(reset)
-        return None
 
     def _parse_param(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -600,7 +595,6 @@ class TofParser:
         if ip is None:
             raise TofParseError(line_no, "param statement is only valid in an ip document")
         ip.parameters.append(Parameter(name=name, value=value, source=self._prov(sources)))
-        return None
 
     def _parse_instance(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -642,7 +636,6 @@ class TofParser:
                     source=self._prov(sources),
                 )
             )
-        return None
 
     # -- SoC integration statements ------------------------------------------
 
@@ -663,7 +656,7 @@ class TofParser:
         for inst in soc.instantiations:
             if inst.instance_name == inst_name:
                 inst.connections.append(PortConnection(port_name=port_name, net_expr=net))
-                return None
+                return
         inst = ModuleInstantiation(
             module_name="",
             instance_name=inst_name,
@@ -672,7 +665,7 @@ class TofParser:
             source=self._prov(sources),
         )
         soc.instantiations.append(inst)
-        return None
+        return
 
     def _parse_define(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -684,7 +677,6 @@ class TofParser:
         value: int | str = scalar if isinstance(scalar, (int, str)) else str(scalar)
         if soc is not None:
             soc.firmware_defines.append(FirmwareDefine(name=name, value=value, source=self._prov(sources)))
-        return None
 
     def _parse_assertion(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -713,7 +705,6 @@ class TofParser:
                     source=self._prov(sources),
                 )
             )
-        return None
 
     def _parse_irqmap(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -726,7 +717,6 @@ class TofParser:
             soc.interrupt_map.append(
                 InterruptMapping(signal=signal, cpu_irq=irq, source=self._prov(sources))
             )
-        return None
 
     def _parse_region(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -754,7 +744,6 @@ class TofParser:
                     name=name, base=base, size=size, owner=owner, source=self._prov(sources)
                 )
             )
-        return None
 
     def _parse_vplan(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, "")
@@ -782,7 +771,6 @@ class TofParser:
                     source=self._prov(sources),
                 )
             )
-        return None
 
     # -- binds and findings ---------------------------------------------------
 
@@ -822,7 +810,6 @@ class TofParser:
                 provenance=sources[0] if sources else None,
             )
         )
-        return None
 
     def _node_ref(self, line_no: int, token: str) -> NodeRef:
         t = _unquote(token)
@@ -906,7 +893,6 @@ class TofParser:
                 sources=sources,
             )
         )
-        return None
 
 
 def _soc_is_empty(soc: SocSnapshot) -> bool:
@@ -957,4 +943,4 @@ def parse_file(path: str) -> TapeoutDocument:
         return parse_tapeout(f.read())
 
 
-__all__ = ["TofParseError", "TofParser", "parse_tapeout", "parse_file", "TOF_VERSION"]
+__all__ = ["TOF_VERSION", "TofParseError", "TofParser", "parse_file", "parse_tapeout"]

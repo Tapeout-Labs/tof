@@ -1,5 +1,8 @@
 # TOF — Tapeout Object Format
 
+[![CI](https://github.com/Tapeout-Labs/tof/actions/workflows/ci.yml/badge.svg)](https://github.com/Tapeout-Labs/tof/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A flat-text format for hardware integration contracts. One fact per line, no nesting,
 deterministic grammar. Designed to be readable in a git diff, parseable by an LLM, and
 consumed by machines without an XML/JSON library.
@@ -29,6 +32,8 @@ finding REG-001 confirmed blocking "CONTROL.MODE reset changed" before 0x0 after
 pip install tapeout-tof
 ```
 
+(PyPI package name is `tapeout-tof`; the import is still `tof`.)
+
 ## Usage
 
 ```python
@@ -42,9 +47,21 @@ print(doc.ip.registers[0].qualified_name)  # "dma_regs.CONTROL"
 text = emit_ip(snapshot, top="dma_top")
 ```
 
+## Develop
+
+```
+pip install -e ".[dev]"
+ruff check tof/ tests/
+pytest -q
+```
+
 ## Grammar
 
 The formal grammar is at [`tof/grammar.ebnf`](tof/grammar.ebnf).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
 
 ## Docs
 

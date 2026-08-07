@@ -54,8 +54,8 @@ from tof.models import (
 from tof.parser import TofParseError, parse_file, parse_tapeout
 
 __all__ = [
-    "TOF_VERSION",
     "TOF_EXTRACTOR",
+    "TOF_VERSION",
     "AccessType",
     "AddressRegion",
     "AssertionRef",
