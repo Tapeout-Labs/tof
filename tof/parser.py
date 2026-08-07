@@ -1,0 +1,885 @@
+"""Recursive-descent parser for the Tapeout Object Format (.tapeout).
+
+Line-oriented: each non-blank, non-comment line is exactly one statement.
+The only nesting is `field` lines indented two spaces under their `register`.
+Every parse error raises TofParseError with the 1-based line number.
+"""
+
+from __future__ import annotations
+
+from tof.models import (
+    TOF_EXTRACTOR,
+    TOF_VERSION,
+    AccessType,
+    AddressRegion,
+    AssertionRef,
+    Bind,
+    BindTrust,
+    Clock,
+    ConnectionStyle,
+    Field,
+    Finding,
+    FindingSeverity,
+    FindingStatus,
+    FirmwareDefine,
+    Interrupt,
+    InterruptMapping,
+    IpInstance,
+    IpSnapshot,
+    ModuleInstantiation,
+    NodeKind,
+    NodeRef,
+    Parameter,
+    Port,
+    PortConnection,
+    PortDirection,
+    Provenance,
+    Register,
+    Reset,
+    ResetPolarity,
+    SocSnapshot,
+    TapeoutDocument,
+    VerificationPlanItem,
+)
+
+_ACCESS_BY_TOKEN = {
+    "rw1c": AccessType.RW1C,
+    "rw1s": AccessType.RW1S,
+    "rw0c": AccessType.RW0C,
+    "rw": AccessType.RW,
+    "r": AccessType.RO,
+    "w": AccessType.WO,
+    "na": AccessType.NA,
+}
+
+_STATUS_BY_TOKEN = {
+    "confirmed": FindingStatus.CONFIRMED,
+    "proposed": FindingStatus.PROPOSED,
+    "unknown": FindingStatus.UNKNOWN,
+}
+
+_SEVERITY_BY_TOKEN = {
+    "blocking": FindingSeverity.BLOCKING,
+    "warning": FindingSeverity.WARNING,
+    "info": FindingSeverity.INFO,
+}
+
+
+class TofParseError(ValueError):
+    """A .tapeout document failed to parse. Carries the offending line number."""
+
+    def __init__(self, line_no: int, message: str) -> None:
+        self.line_no = line_no
+        super().__init__(f"line {line_no}: {message}")
+
+
+class _Tokens:
+    """Whitespace-split tokens of a single logical line, respecting double-quoted strings."""
+
+    def __init__(self, line_no: int, raw: str) -> None:
+        self.line_no = line_no
+        self.raw = raw
+        self.tokens = _lex(line_no, raw)
+        self.pos = 0
+
+    def peek(self) -> str | None:
+        if self.pos < len(self.tokens):
+            return self.tokens[self.pos]
+        return None
+
+    def next(self) -> str:
+        if self.pos >= len(self.tokens):
+            raise TofParseError(self.line_no, "unexpected end of line")
+        tok = self.tokens[self.pos]
+        self.pos += 1
+        return tok
+
+    def expect(self, keyword: str) -> None:
+        tok = self.next()
+        if tok != keyword:
+            raise TofParseError(self.line_no, f"expected '{keyword}', got '{tok}'")
+
+    def remaining(self) -> list[str]:
+        rest = self.tokens[self.pos :]
+        self.pos = len(self.tokens)
+        return rest
+
+
+def _lex(line_no: int, raw: str) -> list[str]:
+    """Split a line into tokens. Double-quoted strings are single tokens (with escapes)."""
+    tokens: list[str] = []
+    i = 0
+    n = len(raw)
+    while i < n:
+        c = raw[i]
+        if c in " \t":
+            i += 1
+            continue
+        if c == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                ch = raw[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = raw[i + 1]
+                    buf.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(nxt, nxt))
+                    i += 2
+                    continue
+                if ch == '"':
+                    i += 1
+                    break
+                buf.append(ch)
+                i += 1
+            else:
+                raise TofParseError(line_no, "unterminated quoted string")
+            tokens.append("\0STR\0" + "".join(buf))
+            continue
+        # bareword: run until whitespace
+        start = i
+        while i < n and raw[i] not in " \t":
+            i += 1
+        tokens.append(raw[start:i])
+    return tokens
+
+
+def _unquote(token: str) -> str:
+    """Return the string value of a token, stripping the internal quoted-string marker."""
+    if token.startswith("\0STR\0"):
+        return token[len("\0STR\0"):]
+    return token
+
+
+def _is_quoted(token: str) -> bool:
+    return token.startswith("\0STR\0")
+
+
+def _parse_hex(line_no: int, token: str) -> int:
+    t = _unquote(token)
+    if not t.startswith("0x"):
+        raise TofParseError(line_no, f"expected 0x-prefixed hex, got '{t}'")
+    try:
+        return int(t, 16)
+    except ValueError as exc:
+        raise TofParseError(line_no, f"invalid hex '{t}'") from exc
+
+
+def _parse_int(line_no: int, token: str) -> int:
+    t = _unquote(token)
+    try:
+        return int(t, 0)
+    except ValueError as exc:
+        raise TofParseError(line_no, f"invalid integer '{t}'") from exc
+
+
+def _parse_bitrange(line_no: int, token: str) -> tuple[int, int]:
+    """Parse '[msb:lsb]' -> (lsb, width)."""
+    t = _unquote(token)
+    if not (t.startswith("[") and t.endswith("]") and ":" in t):
+        raise TofParseError(line_no, f"expected bitrange [msb:lsb], got '{t}'")
+    inner = t[1:-1]
+    msb_s, lsb_s = inner.split(":", 1)
+    try:
+        msb, lsb = int(msb_s), int(lsb_s)
+    except ValueError as exc:
+        raise TofParseError(line_no, f"invalid bitrange '{t}'") from exc
+    if msb < lsb:
+        raise TofParseError(line_no, f"bitrange msb<lsb in '{t}'")
+    return lsb, msb - lsb + 1
+
+
+def _split_source(tokens: list[str]) -> tuple[list[str], list[Provenance]]:
+    """Slice off trailing `@ path[:line]` source annotations. Returns (body, sources).
+
+    Multiple sources may appear (findings cite several). Each is `@` followed by one token.
+    """
+    sources: list[Provenance] = []
+    body = list(tokens)
+    while len(body) >= 2 and body[-2] == "@":
+        tail_tok = body[-1]
+        if _is_quoted(tail_tok):
+            # quoted artifact is literal — never split for a line number
+            artifact, line = _unquote(tail_tok), None
+        else:
+            target = _unquote(tail_tok)
+            artifact, line = target, None
+            if ":" in target:
+                head, tail = target.rsplit(":", 1)
+                if tail.isdigit():
+                    artifact, line = head, int(tail)
+        sources.insert(0, Provenance(artifact=artifact, line=line, extractor=TOF_EXTRACTOR))
+        body = body[:-2]
+    return body, sources
+
+
+class TofParser:
+    """Parses .tapeout text into a TapeoutDocument."""
+
+    def __init__(self, text: str) -> None:
+        self._lines = text.splitlines()
+        self._doc: TapeoutDocument | None = None
+
+    def parse(self) -> TapeoutDocument:
+        version, subject_kind, subject_name, revision, top, start_idx = self._parse_header()
+        ip: IpSnapshot | None = None
+        soc: SocSnapshot | None = None
+        binds: list[Bind] = []
+        findings: list[Finding] = []
+        if subject_kind == "ip":
+            ip = IpSnapshot(name=subject_name or "", version=revision)
+            soc = SocSnapshot()
+        else:
+            soc = SocSnapshot()
+
+        last_register: Register | None = None
+        for idx in range(start_idx, len(self._lines)):
+            raw = self._lines[idx]
+            line_no = idx + 1
+            if not raw.strip() or raw.lstrip().startswith("#"):
+                continue
+
+            indented = raw.startswith("  ") and not raw.startswith("   ")
+            body_tokens, sources = _split_source(_lex(line_no, raw.strip()))
+            if not body_tokens:
+                continue
+            keyword = body_tokens[0]
+
+            if keyword == "field":
+                if last_register is None:
+                    raise TofParseError(line_no, "field statement without a preceding register")
+                if not indented:
+                    raise TofParseError(line_no, "field statement must be indented two spaces")
+                last_register.fields.append(self._parse_field(line_no, body_tokens, sources))
+                continue
+
+            # Any non-field statement ends the current register's field block.
+            last_register = None
+            handler = self._dispatch(keyword)
+            if handler is None:
+                raise TofParseError(line_no, f"unknown statement '{keyword}'")
+            result = handler(line_no, body_tokens, sources, ip, soc, binds, findings)
+            if isinstance(result, Register):
+                last_register = result
+
+        # For ip-subject: drop scratch SoC container if no integration facts appeared
+        if subject_kind == "ip" and soc is not None and _soc_is_empty(soc):
+            soc = None
+
+        self._doc = TapeoutDocument(
+            version=version,
+            subject_kind=subject_kind,
+            subject_name=subject_name,
+            revision=revision,
+            top=top,
+            ip=ip,
+            soc=soc,
+            binds=binds,
+            findings=findings,
+        )
+        return self._doc
+
+    # -- header ---------------------------------------------------------------
+
+    def _parse_header(self) -> tuple[int, str, str | None, str | None, str | None, int]:
+        idx = 0
+        while idx < len(self._lines) and (
+            not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")
+        ):
+            idx += 1
+        if idx >= len(self._lines):
+            raise TofParseError(1, "empty document (missing 'tapeout <version>' header)")
+
+        line_no = idx + 1
+        toks = _Tokens(line_no, self._lines[idx].strip())
+        toks.expect("tapeout")
+        version = _parse_int(line_no, toks.next())
+        if version != TOF_VERSION:
+            raise TofParseError(line_no, f"unsupported format version {version}")
+        idx += 1
+
+        while idx < len(self._lines) and (
+            not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")
+        ):
+            idx += 1
+        if idx >= len(self._lines):
+            raise TofParseError(line_no, "missing subject line (ip/soc) after header")
+
+        subj_line_no = idx + 1
+        subj = _Tokens(subj_line_no, self._lines[idx].strip())
+        kind = subj.next()
+        subject_name: str | None = None
+        revision: str | None = None
+        top: str | None = None
+        if kind == "ip":
+            subject_name = _unquote(subj.next())
+            while subj.peek() is not None:
+                attr = subj.next()
+                if attr == "revision":
+                    revision = _unquote(subj.next())
+                elif attr == "top":
+                    top = _unquote(subj.next())
+                else:
+                    raise TofParseError(subj_line_no, f"unexpected ip attribute '{attr}'")
+        elif kind == "soc":
+            if subj.peek() is not None:
+                subject_name = _unquote(subj.next())
+        else:
+            raise TofParseError(subj_line_no, f"expected 'ip' or 'soc', got '{kind}'")
+        idx += 1
+        return version, kind, subject_name, revision, top, idx
+
+    # -- dispatch -------------------------------------------------------------
+
+    def _dispatch(self, keyword: str):
+        return {
+            "module": self._parse_module,
+            "port": self._parse_port,
+            "register": self._parse_register,
+            "interrupt": self._parse_interrupt,
+            "clock": self._parse_clock,
+            "reset": self._parse_reset,
+            "param": self._parse_param,
+            "instance": self._parse_instance,
+            "connection": self._parse_connection,
+            "define": self._parse_define,
+            "assertion": self._parse_assertion,
+            "irqmap": self._parse_irqmap,
+            "region": self._parse_region,
+            "vplan": self._parse_vplan,
+            "bind": self._parse_bind,
+            "finding": self._parse_finding,
+        }.get(keyword)
+
+    def _prov(self, sources: list[Provenance]) -> Provenance:
+        if sources:
+            return sources[0]
+        return Provenance(artifact="", line=None, extractor=TOF_EXTRACTOR)
+
+    # -- IP interface statements ---------------------------------------------
+
+    def _parse_module(self, line_no, tokens, sources, ip, soc, binds, findings):
+        # module <name> [ports N] [registers N] [interrupts N]
+        # Purely informational counts — authoritative facts are individual statements.
+        return None
+
+    def _parse_port(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("port")
+        name = _unquote(t.next())
+        direction = PortDirection(t.next())
+        width = 1
+        width_unresolved = False
+        while t.peek() is not None:
+            tok = t.next()
+            if tok.startswith("[") and tok.endswith("]") and ":" in tok:
+                lsb, w = _parse_bitrange(line_no, tok)
+                width = lsb + w  # [msb:0] -> width msb+1
+            elif tok == "unresolved":
+                width_unresolved = True
+            else:
+                raise TofParseError(line_no, f"unexpected port attribute '{tok}'")
+        port = Port(
+            name=name,
+            direction=direction,
+            width=width,
+            width_unresolved=width_unresolved,
+            source=self._prov(sources),
+        )
+        (ip.ports if ip is not None else soc.wrapper_ports).append(port)
+        return None
+
+    def _parse_register(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("register")
+        name = _unquote(t.next())
+        offset = None
+        width = 32
+        block_path = None
+        owner = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "offset":
+                offset = _parse_hex(line_no, t.next())
+            elif attr == "width":
+                width = _parse_int(line_no, t.next())
+            elif attr == "reset":
+                _parse_hex(line_no, t.next())  # composed word; recomputed from fields
+            elif attr == "block":
+                block_path = _unquote(t.next())
+            elif attr == "owner":
+                owner = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected register attribute '{attr}'")
+        if offset is None:
+            raise TofParseError(line_no, "register missing required 'offset'")
+        reg = Register(
+            name=name,
+            offset=offset,
+            width=width,
+            block_path=block_path,
+            owner=owner,
+            source=self._prov(sources),
+        )
+        (ip.registers if ip is not None else soc.registers).append(reg)
+        return reg
+
+    def _parse_field(self, line_no, tokens, sources) -> Field:
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("field")
+        name = _unquote(t.next())
+        lsb, width = _parse_bitrange(line_no, t.next())
+        reset = None
+        sw = AccessType.RW
+        hw = AccessType.NA
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "reset":
+                reset = _parse_hex(line_no, t.next())
+            elif attr == "sw":
+                sw = self._access(line_no, t.next())
+            elif attr == "hw":
+                hw = self._access(line_no, t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected field attribute '{attr}'")
+        return Field(
+            name=name,
+            lsb=lsb,
+            width=width,
+            reset=reset,
+            sw_access=sw,
+            hw_access=hw,
+            source=self._prov(sources),
+        )
+
+    def _access(self, line_no: int, token: str) -> AccessType:
+        t = _unquote(token)
+        if t not in _ACCESS_BY_TOKEN:
+            raise TofParseError(line_no, f"unknown access '{t}'")
+        return _ACCESS_BY_TOKEN[t]
+
+    def _parse_interrupt(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("interrupt")
+        name = _unquote(t.next())
+        width = 1
+        dest = None
+        irq = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "width":
+                width = _parse_int(line_no, t.next())
+            elif attr == "dest":
+                dest = _unquote(t.next())
+            elif attr == "irq":
+                irq = _parse_int(line_no, t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected interrupt attribute '{attr}'")
+        irq_obj = Interrupt(
+            name=name, width=width, destination=dest, cpu_irq=irq, source=self._prov(sources)
+        )
+        if ip is None:
+            raise TofParseError(line_no, "interrupt statement is only valid in an ip document")
+        ip.interrupts.append(irq_obj)
+        return None
+
+    def _parse_clock(self, line_no, tokens, sources, ip, soc, binds, findings):
+        if len(tokens) < 2:
+            raise TofParseError(line_no, "clock statement missing name")
+        if len(tokens) > 2:
+            raise TofParseError(line_no, f"unexpected trailing tokens after clock name: {tokens[2:]}")
+        name = _unquote(tokens[1])
+        if ip is None:
+            raise TofParseError(line_no, "clock statement is only valid in an ip document")
+        ip.clocks.append(Clock(name=name, source=self._prov(sources)))
+        return None
+
+    def _parse_reset(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("reset")
+        name = _unquote(t.next())
+        t.expect("polarity")
+        polarity = ResetPolarity(t.next())
+        reset = Reset(name=name, polarity=polarity, source=self._prov(sources))
+        if ip is not None:
+            ip.resets.append(reset)
+        else:
+            soc.wrapper_resets.append(reset)
+        return None
+
+    def _parse_param(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("param")
+        name = _unquote(t.next())
+        value: str | int | float | None = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "value":
+                value = _scalar_from_token(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected param attribute '{attr}'")
+        if ip is None:
+            raise TofParseError(line_no, "param statement is only valid in an ip document")
+        ip.parameters.append(Parameter(name=name, value=value, source=self._prov(sources)))
+        return None
+
+    def _parse_instance(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("instance")
+        inst_name = _unquote(t.next())
+        t.expect("of")
+        module_name = _unquote(t.next())
+        overrides: dict[str, str] = {}
+        style = ConnectionStyle.NAMED
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "override":
+                key = _unquote(t.next())
+                val_scalar = _scalar_from_token(t.next())
+                overrides[key] = str(val_scalar)
+            elif attr == "style":
+                try:
+                    style = ConnectionStyle(t.next())
+                except ValueError as exc:
+                    raise TofParseError(line_no, "unknown connection style") from exc
+            else:
+                raise TofParseError(line_no, f"unexpected instance attribute '{attr}'")
+        if ip is not None:
+            ip.instances.append(
+                IpInstance(
+                    module_name=module_name,
+                    instance_name=inst_name,
+                    parameter_overrides=overrides,
+                    source=self._prov(sources),
+                )
+            )
+        elif soc is not None:
+            soc.instantiations.append(
+                ModuleInstantiation(
+                    module_name=module_name,
+                    instance_name=inst_name,
+                    connection_style=style,
+                    source=self._prov(sources),
+                )
+            )
+        return None
+
+    # -- SoC integration statements ------------------------------------------
+
+    def _parse_connection(self, line_no, tokens, sources, ip, soc, binds, findings):
+        # connection <inst>.<port> -> <net>
+        if len(tokens) < 2:
+            raise TofParseError(line_no, "connection statement is incomplete")
+        head = _unquote(tokens[1])
+        if "." not in head:
+            raise TofParseError(line_no, "connection requires <instance>.<port>")
+        inst_name, port_name = head.split(".", 1)
+        arrow_idx = tokens.index("->") if "->" in tokens else -1
+        if arrow_idx == -1 or arrow_idx + 1 >= len(tokens):
+            raise TofParseError(line_no, "connection missing '-> <net>'")
+        net = _unquote(tokens[arrow_idx + 1])
+        if ip is not None:
+            raise TofParseError(line_no, "connection statement is only valid in a soc document")
+        for inst in soc.instantiations:
+            if inst.instance_name == inst_name:
+                inst.connections.append(PortConnection(port_name=port_name, net_expr=net))
+                return None
+        inst = ModuleInstantiation(
+            module_name="",
+            instance_name=inst_name,
+            connections=[PortConnection(port_name=port_name, net_expr=net)],
+            connection_style=ConnectionStyle.NAMED,
+            source=self._prov(sources),
+        )
+        soc.instantiations.append(inst)
+        return None
+
+    def _parse_define(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("define")
+        name = _unquote(t.next())
+        t.expect("value")
+        scalar = _scalar_from_token(t.next())
+        value: int | str = scalar if isinstance(scalar, (int, str)) else str(scalar)
+        if soc is not None:
+            soc.firmware_defines.append(FirmwareDefine(name=name, value=value, source=self._prov(sources)))
+        return None
+
+    def _parse_assertion(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("assertion")
+        name = _unquote(t.next())
+        signals: list[str] = []
+        expects: dict[str, int | str] = {}
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "signals":
+                signals = [s for s in _unquote(t.next()).split(",") if s]
+            elif attr == "expects":
+                for pair in _unquote(t.next()).split(","):
+                    if "=" in pair:
+                        k, v = pair.split("=", 1)
+                        expects[k] = int(v, 0) if _looks_int(v) else v
+            else:
+                raise TofParseError(line_no, f"unexpected assertion attribute '{attr}'")
+        if soc is not None:
+            soc.assertions.append(
+                AssertionRef(
+                    name=name,
+                    referenced_signals=signals,
+                    expected_values=expects,
+                    source=self._prov(sources),
+                )
+            )
+        return None
+
+    def _parse_irqmap(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("irqmap")
+        signal = _unquote(t.next())
+        t.expect("irq")
+        irq = _parse_int(line_no, t.next())
+        if soc is not None:
+            soc.interrupt_map.append(
+                InterruptMapping(signal=signal, cpu_irq=irq, source=self._prov(sources))
+            )
+        return None
+
+    def _parse_region(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("region")
+        name = _unquote(t.next())
+        base = None
+        size = None
+        owner = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "base":
+                base = _parse_hex(line_no, t.next())
+            elif attr == "size":
+                size = _parse_hex(line_no, t.next())
+            elif attr == "owner":
+                owner = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected region attribute '{attr}'")
+        if base is None or size is None:
+            raise TofParseError(line_no, "region requires 'base' and 'size'")
+        if soc is not None:
+            soc.address_regions.append(
+                AddressRegion(
+                    name=name, base=base, size=size, owner=owner, source=self._prov(sources)
+                )
+            )
+        return None
+
+    def _parse_vplan(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("vplan")
+        item_id = _unquote(t.next())
+        description = _unquote(t.next())
+        signals: list[str] = []
+        registers: list[str] = []
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "signals":
+                signals = [s for s in _unquote(t.next()).split(",") if s]
+            elif attr == "registers":
+                registers = [s for s in _unquote(t.next()).split(",") if s]
+            else:
+                raise TofParseError(line_no, f"unexpected vplan attribute '{attr}'")
+        if soc is not None:
+            soc.verification_plan_items.append(
+                VerificationPlanItem(
+                    item_id=item_id,
+                    description=description,
+                    referenced_signals=signals,
+                    referenced_registers=registers,
+                    source=self._prov(sources),
+                )
+            )
+        return None
+
+    # -- binds and findings ---------------------------------------------------
+
+    def _parse_bind(self, line_no, tokens, sources, ip, soc, binds, findings):
+        if "->" not in tokens:
+            raise TofParseError(line_no, "bind missing '->'")
+        arrow = tokens.index("->")
+        if arrow < 2 or arrow + 1 >= len(tokens):
+            raise TofParseError(line_no, "bind requires '<src> -> <target>'")
+        source_ref = self._node_ref(line_no, tokens[1])
+        target_ref = self._node_ref(line_no, tokens[arrow + 1])
+        value = None
+        confidence = None
+        trust = BindTrust.CONFIRMED
+        rest = tokens[arrow + 2:]
+        i = 0
+        while i < len(rest):
+            attr = rest[i]
+            if attr == "value":
+                value = _parse_hex(line_no, rest[i + 1])
+                i += 2
+            elif attr == "confidence":
+                confidence = float(_unquote(rest[i + 1]))
+                i += 2
+            elif attr in ("confirmed", "proposed"):
+                trust = BindTrust(attr)
+                i += 1
+            else:
+                raise TofParseError(line_no, f"unexpected bind attribute '{attr}'")
+        binds.append(
+            Bind(
+                source=source_ref,
+                target=target_ref,
+                value=value,
+                confidence=confidence,
+                trust=trust,
+                provenance=sources[0] if sources else None,
+            )
+        )
+        return None
+
+    def _node_ref(self, line_no: int, token: str) -> NodeRef:
+        t = _unquote(token)
+        if ":" not in t:
+            raise TofParseError(line_no, f"node ref requires kind:name, got '{t}'")
+        kind_s, name = t.split(":", 1)
+        try:
+            kind = NodeKind(kind_s)
+        except ValueError as exc:
+            raise TofParseError(line_no, f"unknown node kind '{kind_s}'") from exc
+        return NodeRef(kind=kind, name=name)
+
+    def _parse_finding(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("finding")
+        rule_id = _unquote(t.next())
+        status_tok = _unquote(t.next())
+        severity_tok = _unquote(t.next())
+        if status_tok not in _STATUS_BY_TOKEN:
+            raise TofParseError(line_no, f"unknown finding status '{status_tok}'")
+        if severity_tok not in _SEVERITY_BY_TOKEN:
+            raise TofParseError(line_no, f"unknown finding severity '{severity_tok}'")
+        title_tok = t.next()
+        if not _is_quoted(title_tok):
+            raise TofParseError(line_no, "finding title must be a quoted string")
+        title = _unquote(title_tok)
+        before = after = None
+        register_ref = field_ref = port_ref = reset_ref = candidate_reset_ref = None
+        register_offset = register_offset_after = None
+        confidence = None
+        reason_codes: list[str] = []
+        description: str | None = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "before":
+                before = _unquote(t.next())
+            elif attr == "after":
+                after = _unquote(t.next())
+            elif attr == "register":
+                register_ref = _unquote(t.next())
+            elif attr == "field":
+                field_ref = _unquote(t.next())
+            elif attr == "port":
+                port_ref = _unquote(t.next())
+            elif attr == "reset_sig":
+                reset_ref = _unquote(t.next())
+            elif attr == "candidate_reset_sig":
+                candidate_reset_ref = _unquote(t.next())
+            elif attr == "offset":
+                register_offset = _parse_hex(line_no, t.next())
+            elif attr == "offset_after":
+                register_offset_after = _parse_hex(line_no, t.next())
+            elif attr == "confidence":
+                confidence = float(_unquote(t.next()))
+            elif attr == "reasons":
+                reason_codes = [c for c in _unquote(t.next()).split(",") if c]
+            elif attr == "desc":
+                description = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected finding attribute '{attr}'")
+        findings.append(
+            Finding(
+                rule_id=rule_id,
+                title=title,
+                status=_STATUS_BY_TOKEN[status_tok],
+                severity=_SEVERITY_BY_TOKEN[severity_tok],
+                description=description if description is not None else title,
+                before=before,
+                after=after,
+                register_ref=register_ref,
+                field_ref=field_ref,
+                port_ref=port_ref,
+                reset_ref=reset_ref,
+                candidate_reset_ref=candidate_reset_ref,
+                register_offset=register_offset,
+                register_offset_after=register_offset_after,
+                confidence=confidence,
+                reason_codes=reason_codes,
+                requires_human_review=_STATUS_BY_TOKEN[status_tok] != FindingStatus.CONFIRMED,
+                sources=sources,
+            )
+        )
+        return None
+
+
+def _soc_is_empty(soc: SocSnapshot) -> bool:
+    return not (
+        soc.wrapper_ports
+        or soc.wrapper_resets
+        or soc.instantiations
+        or soc.interrupt_map
+        or soc.firmware_defines
+        or soc.assertions
+        or soc.verification_plan_items
+        or soc.address_regions
+        or soc.registers
+    )
+
+
+def _looks_int(raw: str) -> bool:
+    try:
+        int(raw, 0)
+        return True
+    except ValueError:
+        return False
+
+
+def _scalar_from_token(token: str) -> int | float | str:
+    """Invert `_emit_scalar`: quoted -> str, bare dotted/exponent -> float, bare integral -> int."""
+    if _is_quoted(token):
+        return _unquote(token)
+    raw = token
+    if _looks_int(raw):
+        return int(raw, 0)
+    try:
+        if any(c in raw for c in ".eE"):
+            return float(raw)
+    except ValueError:
+        pass
+    return raw
+
+
+def parse_tapeout(text: str) -> TapeoutDocument:
+    """Parse a .tapeout document string into a TapeoutDocument. Raises TofParseError on any error."""
+    return TofParser(text).parse()
+
+
+def parse_file(path: str) -> TapeoutDocument:
+    """Parse a .tapeout file from disk. Raises TofParseError on any error."""
+    with open(path, "r", encoding="utf-8") as f:
+        return parse_tapeout(f.read())
+
+
+__all__ = ["TofParseError", "TofParser", "parse_tapeout", "parse_file", "TOF_VERSION"]

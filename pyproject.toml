@@ -1,0 +1,35 @@
+[project]
+name = "tof"
+version = "0.1.0"
+description = "Parser and emitter for the Tapeout Object Format (.tapeout) — a flat-text hardware integration contract"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "Proprietary"}
+authors = [
+    {name = "Tapeout Labs", email = "hello@tapeoutlabs.com"},
+]
+keywords = ["soc", "ip", "verification", "eda", "hardware", "systemverilog", "integration", "chip", "rtl"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
+dependencies = ["pydantic>=2.0.0"]
+
+[project.urls]
+Homepage = "https://tapeoutlabs.com"
+Documentation = "https://docs.tapeoutlabs.com"
+Repository = "https://github.com/Tapeout-Labs/tof"
+HuggingFace = "https://huggingface.co/tapeout-labs"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.ruff]
+line-length = 120
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

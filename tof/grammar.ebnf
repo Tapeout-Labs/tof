@@ -1,0 +1,244 @@
+(*
+ * Tapeout Object Format (.tapeout) — formal grammar, version 1.
+ *
+ * Copyright (C) 2026 Tapeout Labs. All Rights Reserved.
+ *
+ * The .tapeout format is the canonical, flat-text representation of hardware
+ * integration data. It normalizes SystemVerilog, SystemRDL, IP-XACT, hjson,
+ * and firmware headers into ONE representation designed for three consumers:
+ *
+ *   1. LLMs        — zero nesting, one fact per line, no structural tokens wasted
+ *   2. Humans      — readable cold in a git diff, no lookup tables, full keywords
+ *   3. Machines    — deterministic grammar, hand-written recursive-descent parser
+ *
+ * Design rules (deliberate, do not "optimize" them away):
+ *   - ONE fact per line. The only permitted nesting is `field` under `register`
+ *     (exactly one level, two-space indent).
+ *   - Full keywords, never dictionary codes. LLM tokenizers price "register"
+ *     and "R" identically; abbreviations only destroy readability.
+ *   - Optional attributes are keyword-prefixed and order-fixed, so a statement
+ *     can omit any of them without positional ambiguity.
+ *   - Every statement may carry a source annotation: `@ path:line`.
+ *   - Numbers that represent hardware values (offsets, resets, masks, bases)
+ *     are hexadecimal with an explicit 0x prefix. Counts and indices are decimal.
+ *   - Cross-artifact relationships are explicit `bind` statements carrying a
+ *     trust tier — `confirmed` (deterministic evidence) or `proposed` (AI,
+ *     requires human review) — and a confidence in [0,1].
+ *)
+
+(* ------------------------------------------------------------------ *)
+(* Document structure                                                  *)
+(* ------------------------------------------------------------------ *)
+
+tapeout_file   = tapeout_header , { statement } , EOF ;
+
+tapeout_header = version_stmt , subject_stmt ;
+
+version_stmt   = "tapeout" , WS , INTEGER , NL ;         (* format version, currently 1 *)
+
+subject_stmt   = ip_stmt | soc_stmt ;
+
+ip_stmt        = "ip" , WS , identifier ,
+                 [ WS , "revision" , WS , atom ] ,
+                 [ WS , "top" , WS , identifier ] , NL ;
+
+soc_stmt       = "soc" , [ WS , identifier ] , NL ;
+
+statement      = module_stmt
+               | port_stmt
+               | register_stmt
+               | field_stmt
+               | interrupt_stmt
+               | clock_stmt
+               | reset_stmt
+               | param_stmt
+               | instance_stmt
+               | connection_stmt
+               | define_stmt
+               | assertion_stmt
+               | irqmap_stmt
+               | region_stmt
+               | vplan_stmt
+               | bind_stmt
+               | finding_stmt
+               | COMMENT
+               | BLANK ;
+
+(* ------------------------------------------------------------------ *)
+(* IP interface facts                                                  *)
+(* ------------------------------------------------------------------ *)
+
+module_stmt    = "module" , WS , identifier ,
+                 [ WS , "ports" , WS , INTEGER ] ,
+                 [ WS , "registers" , WS , INTEGER ] ,
+                 [ WS , "interrupts" , WS , INTEGER ] ,
+                 [ src ] , NL ;
+
+port_stmt      = "port" , WS , identifier , WS , direction ,
+                 [ WS , bitrange ] ,                      (* omitted for 1-bit ports *)
+                 [ WS , "unresolved" ] ,                  (* width could not be evaluated *)
+                 [ src ] , NL ;
+
+direction      = "input" | "output" | "inout" ;
+
+register_stmt  = "register" , WS , identifier ,
+                 WS , "offset" , WS , hex_number ,
+                 [ WS , "width" , WS , INTEGER ] ,        (* default 32 *)
+                 [ WS , "reset" , WS , hex_number ] ,     (* composed reset word *)
+                 [ WS , "block" , WS , dotted_name ] ,
+                 [ WS , "owner" , WS , atom ] ,
+                 [ src ] , NL ;
+
+(* field statements appear indented (exactly two spaces) under their register *)
+field_stmt     = FIELD_INDENT , "field" , WS , identifier , WS , bitrange ,
+                 [ WS , "reset" , WS , hex_number ] ,
+                 [ WS , "sw" , WS , access ] ,
+                 [ WS , "hw" , WS , access ] ,
+                 [ src ] , NL ;
+
+access         = "rw1c" | "rw1s" | "rw0c" | "rw" | "r" | "w" | "na" ;
+
+interrupt_stmt = "interrupt" , WS , identifier ,
+                 [ WS , "width" , WS , INTEGER ] ,        (* default 1 *)
+                 [ WS , "dest" , WS , atom ] ,
+                 [ WS , "irq" , WS , INTEGER ] ,
+                 [ src ] , NL ;
+
+clock_stmt     = "clock" , WS , identifier , [ src ] , NL ;
+
+reset_stmt     = "reset" , WS , identifier ,
+                 WS , "polarity" , WS , polarity ,
+                 [ src ] , NL ;
+
+polarity       = "active_low" | "active_high" ;
+
+param_stmt     = "param" , WS , identifier ,
+                 [ WS , "value" , WS , atom ] ,
+                 [ src ] , NL ;
+
+instance_stmt  = "instance" , WS , identifier , WS , "of" , WS , identifier ,
+                 [ src ] , NL ;
+
+(* ------------------------------------------------------------------ *)
+(* SoC integration facts                                               *)
+(* ------------------------------------------------------------------ *)
+
+(* a named port connection inside a wrapper instantiation *)
+connection_stmt = "connection" , WS , identifier , "." , identifier ,
+                  WS , "->" , WS , atom ,
+                  [ src ] , NL ;
+
+define_stmt    = "define" , WS , identifier , WS , "value" , WS , atom ,
+                 [ src ] , NL ;
+
+assertion_stmt = "assertion" , WS , identifier ,
+                 [ WS , "signals" , WS , name_list ] ,
+                 [ WS , "expects" , WS , expect_list ] ,
+                 [ src ] , NL ;
+
+expect_list    = expect_pair , { "," , expect_pair } ;
+expect_pair    = dotted_name , "=" , atom ;
+
+irqmap_stmt    = "irqmap" , WS , identifier , WS , "irq" , WS , INTEGER ,
+                 [ src ] , NL ;
+
+region_stmt    = "region" , WS , identifier ,
+                 WS , "base" , WS , hex_number ,
+                 WS , "size" , WS , hex_number ,
+                 [ WS , "owner" , WS , atom ] ,
+                 [ src ] , NL ;
+
+vplan_stmt     = "vplan" , WS , atom , WS , quoted_string ,
+                 [ WS , "signals" , WS , name_list ] ,
+                 [ WS , "registers" , WS , name_list ] ,
+                 [ src ] , NL ;
+
+(* ------------------------------------------------------------------ *)
+(* Cross-artifact relationships and review results                     *)
+(* ------------------------------------------------------------------ *)
+
+(* A bind is an explicit relationship between two artifacts.
+   `confirmed` binds carry deterministic structural evidence (parser-established).
+   `proposed` binds are AI output and REQUIRE human review before promotion. *)
+bind_stmt      = "bind" , WS , node_ref , WS , "->" , WS , node_ref ,
+                 [ WS , "value" , WS , hex_number ] ,
+                 [ WS , "confidence" , WS , FLOAT ] ,
+                 [ WS , trust_tier ] ,
+                 [ src ] , NL ;
+
+node_ref       = node_kind , ":" , dotted_name ;
+
+node_kind      = "register" | "field" | "port" | "interrupt" | "reset"
+               | "clock" | "param" | "define" | "assertion" | "region"
+               | "wrapper" | "vplan" | "signal" ;
+
+trust_tier     = "confirmed" | "proposed" ;
+
+(* A finding is a review result: what changed and what it breaks. *)
+finding_stmt   = "finding" , WS , rule_id ,
+                 WS , finding_status , WS , finding_severity ,
+                 WS , quoted_string ,                     (* title *)
+                 [ WS , "before" , WS , atom ] ,
+                 [ WS , "after" , WS , atom ] ,
+                 [ WS , "register" , WS , dotted_name ] ,
+                 [ WS , "field" , WS , identifier ] ,
+                 [ WS , "port" , WS , identifier ] ,
+                 [ WS , "reset_sig" , WS , identifier ] ,
+                 [ WS , "candidate_reset_sig" , WS , identifier ] , (* part of finding_id identity *)
+                 [ WS , "offset" , WS , hex_number ] ,             (* register_offset (identity) *)
+                 [ WS , "offset_after" , WS , hex_number ] ,       (* register_offset_after *)
+                 [ WS , "confidence" , WS , FLOAT ] ,
+                 { src } , NL ;                           (* findings may cite several sources *)
+
+rule_id        = UPPER_IDENT , "-" , INTEGER
+               | UPPER_IDENT , "-" , UPPER_IDENT ;        (* e.g. REG-001, PORT-RENAME *)
+
+finding_status = "confirmed" | "proposed" | "unknown" ;
+
+finding_severity = "blocking" | "warning" | "info" ;
+
+(* ------------------------------------------------------------------ *)
+(* Terminals                                                           *)
+(* ------------------------------------------------------------------ *)
+
+src            = WS , "@" , WS , path , [ ":" , INTEGER ] ;
+
+path           = quoted_string | path_bareword ;
+path_bareword  = path_char , { path_char } ;              (* no whitespace, no ':' followed by non-digit *)
+
+bitrange       = "[" , INTEGER , ":" , INTEGER , "]" ;    (* [msb:lsb], msb >= lsb *)
+
+name_list      = dotted_name , { "," , dotted_name } ;
+
+dotted_name    = identifier , { "." , identifier } ;
+
+identifier     = ( LETTER | "_" ) , { LETTER | DIGIT | "_" | "$" } ;
+
+UPPER_IDENT    = UPPER_LETTER , { UPPER_LETTER | DIGIT | "_" } ;
+
+atom           = quoted_string | bareword ;
+bareword       = bare_char , { bare_char } ;              (* any run without whitespace or '"' *)
+
+quoted_string  = '"' , { string_char | escape } , '"' ;
+escape         = "\\" , ( '"' | "\\" | "n" | "t" ) ;
+
+hex_number     = "0x" , HEX_DIGIT , { HEX_DIGIT } ;
+
+FLOAT          = DIGIT , { DIGIT } , [ "." , DIGIT , { DIGIT } ] ;
+
+INTEGER        = DIGIT , { DIGIT } ;
+
+FIELD_INDENT   = "  " ;                                   (* exactly two spaces *)
+
+COMMENT        = "#" , { any_char_except_newline } , NL ;
+
+BLANK          = { " " } , NL ;
+
+WS             = " " , { " " } ;
+
+NL             = ? newline ? ;
+EOF            = ? end of input ? ;
+LETTER         = ? ASCII letter ? ;
+UPPER_LETTER   = ? ASCII uppercase letter ? ;
+DIGIT          = ? ASCII digit 0-9 ? ;
+HEX_DIGIT      = ? ASCII hex digit 0-9a-fA-F ? ;

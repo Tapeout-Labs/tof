@@ -1,0 +1,61 @@
+# TOF — Tapeout Object Format
+
+A flat-text format for hardware integration contracts. One fact per line, no nesting,
+deterministic grammar. Designed to be readable in a git diff, parseable by an LLM, and
+consumed by machines without an XML/JSON library.
+
+```
+tapeout 1
+ip dma_engine revision v2.0 top dma_top
+
+register CONTROL offset 0x00000000 reset 0x00000000 block dma_regs @ dma.rdl:15
+  field EN [0:0] reset 0x0 sw rw @ dma.rdl:16
+  field START [1:1] reset 0x0 sw rw @ dma.rdl:17
+
+port clk_i input @ rtl/dma_top.sv:3
+port data_o output [63:0] @ rtl/dma_top.sv:9
+
+interrupt completion_irq_o dest plic irq 7 @ rtl/dma_top.sv:12
+reset rst_ni polarity active_low @ rtl/dma_top.sv:4
+
+bind field:dma_regs.CONTROL.EN -> define:DMA_CONTROL_EN_MASK value 0x00000001 confirmed
+
+finding REG-001 confirmed blocking "CONTROL.MODE reset changed" before 0x0 after 0x2 register dma_regs.CONTROL field MODE @ dma.rdl:18
+```
+
+## Install
+
+```
+pip install tof
+```
+
+## Usage
+
+```python
+from tof import parse_tapeout, emit_ip, IpSnapshot
+
+# parse a .tapeout file
+doc = parse_tapeout(open("review.tapeout").read())
+print(doc.ip.registers[0].qualified_name)  # "dma_regs.CONTROL"
+
+# emit from a snapshot
+text = emit_ip(snapshot, top="dma_top")
+```
+
+## Grammar
+
+The formal grammar is at [`tof/grammar.ebnf`](tof/grammar.ebnf).
+
+## Docs
+
+Full format specification: [docs.tapeoutlabs.com](https://docs.tapeoutlabs.com)
+
+## Links
+
+- [tapeoutlabs.com](https://tapeoutlabs.com)
+- [HuggingFace](https://huggingface.co/tapeout-labs)
+
+## Authors
+
+- [Justin](https://github.com/Justin-Meme-Sometimes)
+- [Ayo](https://github.com/StandardPropaganda)
