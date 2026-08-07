@@ -138,7 +138,11 @@ param_stmt     = "param" , WS , identifier ,
                  [ src ] , NL ;
 
 instance_stmt  = "instance" , WS , identifier , WS , "of" , WS , identifier ,
+                 { WS , "override" , WS , identifier , WS , atom } ,
+                 [ WS , "style" , WS , connection_style ] ,
                  [ src ] , NL ;
+
+connection_style = "named" | "positional" | "wildcard" | "empty" ;
 
 (* ------------------------------------------------------------------ *)
 (* SoC integration facts                                               *)
@@ -209,6 +213,8 @@ finding_stmt   = "finding" , WS , rule_id ,
                  [ WS , "offset" , WS , hex_number ] ,             (* register_offset (identity) *)
                  [ WS , "offset_after" , WS , hex_number ] ,       (* register_offset_after *)
                  [ WS , "confidence" , WS , FLOAT ] ,
+                 [ WS , "reasons" , WS , name_list ] ,             (* comma-separated reason codes *)
+                 [ WS , "desc" , WS , quoted_string ] ,            (* extended description when != title *)
                  { src } , NL ;                           (* findings may cite several sources *)
 
 rule_id        = UPPER_IDENT , "-" , INTEGER

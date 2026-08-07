@@ -68,7 +68,7 @@ def _src(prov: Provenance | None) -> str:
         return ""
     if ":" in prov.artifact:
         return f" @ {_quote_always(prov.artifact)}"
-    if prov.line:
+    if prov.line is not None:
         return f" @ {_quote(prov.artifact)}:{prov.line}"
     return f" @ {_quote(prov.artifact)}"
 
@@ -236,6 +236,10 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
         line = f"port {_quote(port.name)} {port.direction.value}"
         if port.width > 1:
             line += f" {_bitrange(0, port.width)}"
+        if port.bus:
+            line += f" bus {_quote(port.bus)}"
+        if port.width_unresolved:
+            line += " unresolved"
         line += _src(port.source)
         lines.append(line)
 
@@ -268,8 +272,8 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
         lines.append("")
 
     for define in snapshot.firmware_defines:
-        val = define.value if isinstance(define.value, str) else _hex(define.value)
-        lines.append(f"define {_quote(define.name)} value {_quote(str(val))}{_src(define.source)}")
+        val_tok = _hex(define.value) if isinstance(define.value, int) else _quote_always(str(define.value))
+        lines.append(f"define {_quote(define.name)} value {val_tok}{_src(define.source)}")
 
     for mapping in snapshot.interrupt_map:
         lines.append(f"irqmap {_quote(mapping.signal)} irq {mapping.cpu_irq}{_src(mapping.source)}")
@@ -412,6 +416,11 @@ def emit_document(doc: TapeoutDocument) -> str:
         base = f"tapeout {TOF_VERSION}\n{doc.subject_kind}\n"
 
     extra: list[str] = []
+    if doc.subject_kind == "ip" and doc.soc is not None:
+        soc_lines = _emit_soc_integration_facts(doc.soc)
+        if soc_lines:
+            extra.append("")
+            extra.extend(soc_lines)
     if doc.binds:
         extra.append("")
         extra.extend(emit_bind(b) for b in doc.binds)

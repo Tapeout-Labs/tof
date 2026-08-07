@@ -23,7 +23,7 @@ class Provenance(BaseModel):
     extractor: str
 
     def __str__(self) -> str:
-        if self.line:
+        if self.line is not None:
             return f"{self.artifact}:{self.line}"
         return self.artifact
 

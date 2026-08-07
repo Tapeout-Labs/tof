@@ -838,3 +838,84 @@ def test_existing_example_still_parses():
         # bus is either set or None
         assert port.bus is None or isinstance(port.bus, str)
     assert isinstance(doc.ip.bus_interfaces, list)
+
+
+# ---------------------------------------------------------------------------
+# emit_document round-trip (ip + soc integration facts + binds + findings)
+# ---------------------------------------------------------------------------
+
+
+def test_emit_document_preserves_soc_facts_in_ip_doc():
+    """emit_document on an ip-subject doc with SoC facts must preserve them."""
+    if not EXAMPLE_FILE.exists():
+        pytest.skip("example file not present")
+    text = EXAMPLE_FILE.read_text()
+    doc = parse_tapeout(text)
+    assert doc.soc is not None
+    c1 = emit_document(doc)
+    doc2 = parse_tapeout(c1)
+    assert doc2.soc is not None
+    assert len(doc2.soc.firmware_defines) == len(doc.soc.firmware_defines)
+    assert len(doc2.soc.interrupt_map) == len(doc.soc.interrupt_map)
+    assert len(doc2.soc.address_regions) == len(doc.soc.address_regions)
+    c2 = emit_document(doc2)
+    assert c1 == c2
+
+
+def test_emit_document_fixed_point_full_example():
+    """The example file is a fixed-point under emit_document(parse(...))."""
+    if not EXAMPLE_FILE.exists():
+        pytest.skip("example file not present")
+    text = EXAMPLE_FILE.read_text()
+    c1 = emit_document(parse_tapeout(text))
+    c2 = emit_document(parse_tapeout(c1))
+    assert c1 == c2
+
+
+# ---------------------------------------------------------------------------
+# Line 0 provenance (falsy line number)
+# ---------------------------------------------------------------------------
+
+
+def test_provenance_line_zero_preserved():
+    """Line number 0 must not be dropped (it is falsy but valid)."""
+    reg = Register(
+        name="R", offset=0, source=Provenance(artifact="file.sv", line=0, extractor="x"),
+        fields=[Field(name="F", lsb=0, width=1, reset=0, sw_access=AccessType.RW, source=Provenance(artifact="file.sv", line=0, extractor="x"))],
+    )
+    snap = IpSnapshot(name="t", registers=[reg])
+    doc = parse_tapeout(emit_ip(snap))
+    assert doc.ip.registers[0].source.line == 0
+    assert doc.ip.registers[0].source.artifact == "file.sv"
+
+
+# ---------------------------------------------------------------------------
+# SoC wrapper port bus attribute round-trip
+# ---------------------------------------------------------------------------
+
+
+def test_soc_wrapper_port_bus_attribute():
+    """Bus attribute on SoC wrapper ports must survive round-trip."""
+    soc = SocSnapshot(
+        wrapper_ports=[
+            Port(name="awaddr", direction=PortDirection.INPUT, width=12, bus="apb_s", source=_prov()),
+            Port(name="weird", direction=PortDirection.INPUT, width=8, width_unresolved=True, source=_prov()),
+        ],
+    )
+    doc = parse_tapeout(emit_soc(soc, name="test"))
+    assert doc.soc.wrapper_ports[0].bus == "apb_s"
+    assert doc.soc.wrapper_ports[1].width_unresolved is True
+
+
+# ---------------------------------------------------------------------------
+# Mixed line endings
+# ---------------------------------------------------------------------------
+
+
+def test_crlf_line_endings_parse():
+    """CRLF line endings must not break the parser."""
+    text = "tapeout 1\r\nip dma\r\n\r\nport clk input\r\n"
+    doc = parse_tapeout(text)
+    assert doc.ip is not None
+    assert len(doc.ip.ports) == 1
+    assert doc.ip.ports[0].name == "clk"
