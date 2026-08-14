@@ -13,15 +13,26 @@ from tof.models import (
     Bind,
     BindTrust,
     BusInterface,
+    ClockDomain,
     ConnectionStyle,
+    FieldAccess,
+    FileRef,
+    FileSet,
     Finding,
     FindingSeverity,
     FindingStatus,
     IpSnapshot,
+    Mode,
+    Port,
+    PortTiming,
+    Protocol,
+    ProtocolSignal,
     Provenance,
     Register,
+    RegisterBlock,
     SocSnapshot,
     TapeoutDocument,
+    TypedExtension,
 )
 
 _ACCESS_TOKEN = {
@@ -52,7 +63,23 @@ def _escape(value: str) -> str:
 
 
 def _quote(value: str) -> str:
-    """Quote a value if it contains whitespace or a double quote; otherwise emit bare."""
+    """Quote an atom that would not survive as one unquoted tokenizer token.
+
+    IEEE busType names contain hyphens (`AXI4-Lite`). The parser `_unquote`s protocol
+    and name slots, so canonical emit quotes those. Dotted names (`axi_if.slave`) and
+    comma lists stay bare — they are already one token and match the grammar.
+    """
+    if value == "" or any(c in value for c in ' \t"@-'):
+        return f'"{_escape(value)}"'
+    return value
+
+
+def _quote_path(value: str) -> str:
+    """Quote a source path only when whitespace, quotes, or @ would split the token.
+
+    `@ path:line` is one tokenizer token. Quoting a hyphenated path would emit
+    `@ "dma-upgrade.sv":1` (three tokens) and the parser would see a stray `@`.
+    """
     if value == "" or any(c in value for c in ' \t"@'):
         return f'"{_escape(value)}"'
     return value
@@ -69,8 +96,8 @@ def _src(prov: Provenance | None) -> str:
     if ":" in prov.artifact:
         return f" @ {_quote_always(prov.artifact)}"
     if prov.line is not None:
-        return f" @ {_quote(prov.artifact)}:{prov.line}"
-    return f" @ {_quote(prov.artifact)}"
+        return f" @ {_quote_path(prov.artifact)}:{prov.line}"
+    return f" @ {_quote_path(prov.artifact)}"
 
 
 def _emit_scalar(value: float | str) -> str:
@@ -121,15 +148,7 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
         lines.append("")
 
     for port in snapshot.ports:
-        line = f"port {_quote(port.name)} {port.direction.value}"
-        if port.width > 1:
-            line += f" {_bitrange(0, port.width)}"
-        if port.bus:
-            line += f" bus {_quote(port.bus)}"
-        if port.width_unresolved:
-            line += " unresolved"
-        line += _src(port.source)
-        lines.append(line)
+        lines.append(_emit_port(port))
     if snapshot.ports:
         lines.append("")
 
@@ -141,6 +160,10 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
                 lines.append(_emit_enum(enum))
     if snapshot.registers:
         lines.append("")
+
+    ext_lines = _emit_extended_facts(snapshot)
+    if ext_lines:
+        lines.extend(ext_lines)
 
     for irq in snapshot.interrupts:
         line = f"interrupt {_quote(irq.name)}"
@@ -179,6 +202,25 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+def _emit_port(port: Port) -> str:
+    line = f"port {_quote(port.name)} {port.direction.value}"
+    if port.width > 1:
+        line += f" {_bitrange(0, port.width)}"
+    if port.bus:
+        line += f" bus {_quote(port.bus)}"
+    if port.role:
+        line += f" role {_quote(port.role)}"
+    if port.interface_type:
+        iface = port.interface_type
+        if port.modport:
+            iface = f"{iface}.{port.modport}"
+        line += f" interface {_quote(iface)}"
+    if port.width_unresolved:
+        line += " unresolved"
+    line += _src(port.source)
+    return line
+
+
 def _emit_field(field) -> str:
     fline = f"  field {_quote(field.name)} {_bitrange(field.lsb, field.width)}"
     if field.reset is not None:
@@ -186,6 +228,10 @@ def _emit_field(field) -> str:
     fline += f" sw {_ACCESS_TOKEN[field.sw_access]}"
     if field.hw_access != AccessType.NA:
         fline += f" hw {_ACCESS_TOKEN[field.hw_access]}"
+    if field.alias_of:
+        fline += f" alias_of {_quote(field.alias_of)}"
+    if field.broadcast_to:
+        fline += f" broadcast_to {_quote(field.broadcast_to)}"
     fline += _src(field.source)
     return fline
 
@@ -194,6 +240,8 @@ def _emit_enum(enum) -> str:
     line = f"    enum {_quote(enum.name)} {_hex(enum.value)}"
     if enum.description:
         line += f" {_quote_always(enum.description)}"
+    if enum.usage:
+        line += f" usage {enum.usage.value}"
     if enum.source:
         line += _src(enum.source)
     return line
@@ -226,6 +274,150 @@ def _emit_bus_interface(bus: BusInterface) -> str:
     return line
 
 
+def _emit_protocol(proto: Protocol) -> str:
+    return f"protocol {_quote(proto.name)}{_src(proto.source)}"
+
+
+def _emit_signal(sig: ProtocolSignal) -> str:
+    line = f"signal {_quote(sig.name)} protocol {_quote(sig.protocol)}"
+    for role in sig.on:
+        line += f" on {role.bus_direction.value} {role.direction.value}"
+    if sig.width is not None:
+        line += f" width {sig.width}"
+    if sig.presence is not None:
+        line += f" {sig.presence.value}"
+    line += _src(sig.source)
+    return line
+
+
+def _emit_block(block: RegisterBlock) -> str:
+    line = f"block {_quote(block.name)}"
+    if block.base is not None:
+        line += f" base {_hex(block.base)}"
+    if block.size is not None:
+        line += f" size {_hex(block.size)}"
+    if block.width is not None:
+        line += f" width {block.width}"
+    if block.region:
+        line += f" region {_quote(block.region)}"
+    line += _src(block.source)
+    return line
+
+
+def _emit_mode(mode: Mode) -> str:
+    line = f"mode {_quote(mode.name)}"
+    if mode.when_field is not None and mode.when_value is not None:
+        line += f" when field:{mode.when_field} = {_hex(mode.when_value)}"
+    line += _src(mode.source)
+    return line
+
+
+def _emit_field_access(access: FieldAccess) -> str:
+    line = f"access field:{access.field} sw {_ACCESS_TOKEN[access.sw]}"
+    if access.mode:
+        line += f" mode {_quote(access.mode)}"
+    line += _src(access.source)
+    return line
+
+
+def _emit_fileset(fileset: FileSet) -> str:
+    line = f"fileset {_quote(fileset.name)}"
+    if fileset.view:
+        line += f" view {_quote(fileset.view)}"
+    if fileset.language:
+        line += f" language {_quote(fileset.language)}"
+    line += _src(fileset.source)
+    return line
+
+
+def _emit_file(ref: FileRef) -> str:
+    return f"file {_quote(ref.path)} fileset {_quote(ref.fileset)}{_src(ref.source)}"
+
+
+def _emit_clockdom(domain: ClockDomain) -> str:
+    line = f"clockdom {_quote(domain.name)} signals {_quote(_join_list(domain.signals))}"
+    if domain.module:
+        line += f" module {_quote(domain.module)}"
+    line += _src(domain.source)
+    return line
+
+
+def _emit_timing(timing: PortTiming) -> str:
+    line = f"timing port {_quote(timing.port)} clock {_quote(timing.clock)} delay {timing.delay}"
+    if timing.edge is not None:
+        line += f" edge {timing.edge.value}"
+    if timing.kind is not None:
+        line += f" kind {timing.kind.value}"
+    line += _src(timing.source)
+    return line
+
+
+def _emit_ext(ext: TypedExtension) -> str:
+    return (
+        f"ext vendor {_quote(ext.vendor)} key {_quote(ext.key)} "
+        f"value {_emit_scalar(ext.value)}{_src(ext.source)}"
+    )
+
+
+def _emit_extended_facts(snapshot: IpSnapshot | SocSnapshot) -> list[str]:
+    """Emit protocol/block/mode/fileset/clock/timing/ext facts in a stable order."""
+    lines: list[str] = []
+
+    proto_lines = [_emit_protocol(p) for p in sorted(snapshot.protocols, key=lambda p: p.name)]
+    proto_lines.extend(
+        _emit_signal(s) for s in sorted(snapshot.protocol_signals, key=lambda s: (s.protocol, s.name))
+    )
+    if proto_lines:
+        lines.extend(proto_lines)
+        lines.append("")
+
+    block_lines = [
+        _emit_block(b)
+        for b in sorted(snapshot.blocks, key=lambda b: (b.base is None, b.base or 0, b.name))
+    ]
+    if block_lines:
+        lines.extend(block_lines)
+        lines.append("")
+
+    mode_lines = [_emit_mode(m) for m in sorted(snapshot.modes, key=lambda m: m.name)]
+    mode_lines.extend(
+        _emit_field_access(a)
+        for a in sorted(snapshot.field_accesses, key=lambda a: (a.field, a.mode or ""))
+    )
+    if mode_lines:
+        lines.extend(mode_lines)
+        lines.append("")
+
+    file_lines = [_emit_fileset(fs) for fs in sorted(snapshot.filesets, key=lambda fs: fs.name)]
+    file_lines.extend(
+        _emit_file(f) for f in sorted(snapshot.files, key=lambda f: (f.fileset, f.path))
+    )
+    if file_lines:
+        lines.extend(file_lines)
+        lines.append("")
+
+    clock_lines = [_emit_clockdom(c) for c in sorted(snapshot.clock_domains, key=lambda c: c.name)]
+    if clock_lines:
+        lines.extend(clock_lines)
+        lines.append("")
+
+    timing_lines = [
+        _emit_timing(t) for t in sorted(snapshot.timings, key=lambda t: (t.port, t.clock, t.delay))
+    ]
+    if timing_lines:
+        lines.extend(timing_lines)
+        lines.append("")
+
+    ext_lines = [
+        _emit_ext(e) for e in sorted(snapshot.extensions, key=lambda e: (e.vendor, e.key))
+    ]
+    if ext_lines:
+        lines.extend(ext_lines)
+        lines.append("")
+
+    return lines
+
+
 def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
     """Serialize a SocSnapshot to canonical .tapeout text."""
     lines: list[str] = [f"tapeout {TOF_VERSION}"]
@@ -233,15 +425,7 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
     lines.append("")
 
     for port in snapshot.wrapper_ports:
-        line = f"port {_quote(port.name)} {port.direction.value}"
-        if port.width > 1:
-            line += f" {_bitrange(0, port.width)}"
-        if port.bus:
-            line += f" bus {_quote(port.bus)}"
-        if port.width_unresolved:
-            line += " unresolved"
-        line += _src(port.source)
-        lines.append(line)
+        lines.append(_emit_port(port))
 
     for reset in snapshot.wrapper_resets:
         lines.append(f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}")
@@ -270,6 +454,10 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
                 lines.append(_emit_enum(enum))
     if snapshot.registers:
         lines.append("")
+
+    ext_lines = _emit_extended_facts(snapshot)
+    if ext_lines:
+        lines.extend(ext_lines)
 
     for define in snapshot.firmware_defines:
         val_tok = _hex(define.value) if isinstance(define.value, int) else _quote_always(str(define.value))
@@ -369,7 +557,7 @@ def emit_finding(finding: Finding) -> str:
     return line
 
 
-def _emit_soc_integration_facts(soc: SocSnapshot) -> list[str]:
+def emit_soc_integration_facts(soc: SocSnapshot) -> list[str]:
     lines: list[str] = []
     for define in soc.firmware_defines:
         val_tok = _hex(define.value) if isinstance(define.value, int) else _quote_always(str(define.value))
@@ -396,7 +584,7 @@ def emit_review(
     base = emit_ip(candidate, top=top)
     sections: list[str] = []
     if soc is not None:
-        soc_lines = _emit_soc_integration_facts(soc)
+        soc_lines = emit_soc_integration_facts(soc)
         if soc_lines:
             sections.append("\n".join(soc_lines))
     if findings:
@@ -417,7 +605,7 @@ def emit_document(doc: TapeoutDocument) -> str:
 
     extra: list[str] = []
     if doc.subject_kind == "ip" and doc.soc is not None:
-        soc_lines = _emit_soc_integration_facts(doc.soc)
+        soc_lines = emit_soc_integration_facts(doc.soc)
         if soc_lines:
             extra.append("")
             extra.extend(soc_lines)
@@ -432,4 +620,12 @@ def emit_document(doc: TapeoutDocument) -> str:
     return base
 
 
-__all__ = ["emit_bind", "emit_document", "emit_finding", "emit_ip", "emit_review", "emit_soc"]
+__all__ = [
+    "emit_bind",
+    "emit_document",
+    "emit_finding",
+    "emit_ip",
+    "emit_review",
+    "emit_soc",
+    "emit_soc_integration_facts",
+]

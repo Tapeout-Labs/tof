@@ -1,7 +1,8 @@
 """Recursive-descent parser for the Tapeout Object Format (.tapeout).
 
 Line-oriented: each non-blank, non-comment line is exactly one statement.
-The only nesting is `field` lines indented two spaces under their `register`.
+Permitted nesting is `field` lines indented two spaces under their `register`,
+and `enum` lines indented four spaces under their `field`.
 Every parse error raises TofParseError with the 1-based line number.
 """
 
@@ -18,9 +19,14 @@ from tof.models import (
     BusDirection,
     BusInterface,
     Clock,
+    ClockDomain,
     ConnectionStyle,
     Enumeration,
+    EnumUsage,
     Field,
+    FieldAccess,
+    FileRef,
+    FileSet,
     Finding,
     FindingSeverity,
     FindingStatus,
@@ -29,6 +35,7 @@ from tof.models import (
     InterruptMapping,
     IpInstance,
     IpSnapshot,
+    Mode,
     ModuleInstantiation,
     NodeKind,
     NodeRef,
@@ -36,12 +43,21 @@ from tof.models import (
     Port,
     PortConnection,
     PortDirection,
+    PortTiming,
+    Protocol,
+    ProtocolSignal,
+    ProtocolSignalOn,
     Provenance,
     Register,
+    RegisterBlock,
     Reset,
     ResetPolarity,
+    SignalPresence,
     SocSnapshot,
     TapeoutDocument,
+    TimingEdge,
+    TimingKind,
+    TypedExtension,
     VerificationPlanItem,
 )
 
@@ -235,6 +251,7 @@ class TofParser:
 
         last_register: Register | None = None
         last_field: Field | None = None
+        self._pending_aliases: list[tuple[str, str]] = []
         for idx in range(start_idx, len(self._lines)):
             raw = self._lines[idx]
             line_no = idx + 1
@@ -276,6 +293,9 @@ class TofParser:
             result = handler(line_no, body_tokens, sources, ip, soc, binds, findings)
             if isinstance(result, Register):
                 last_register = result
+
+        self._apply_pending_aliases(ip, soc)
+        binds[:] = _dedupe_binds(binds)
 
         # For ip-subject: drop scratch SoC container if no integration facts appeared
         if subject_kind == "ip" and soc is not None and _soc_is_empty(soc):
@@ -363,6 +383,17 @@ class TofParser:
             "irqmap": self._parse_irqmap,
             "region": self._parse_region,
             "vplan": self._parse_vplan,
+            "protocol": self._parse_protocol,
+            "signal": self._parse_signal,
+            "block": self._parse_block,
+            "fileset": self._parse_fileset,
+            "file": self._parse_file,
+            "clockdom": self._parse_clockdom,
+            "timing": self._parse_timing,
+            "mode": self._parse_mode,
+            "access": self._parse_access,
+            "alias": self._parse_alias,
+            "ext": self._parse_ext,
             "bind": self._parse_bind,
             "finding": self._parse_finding,
         }.get(keyword)
@@ -412,6 +443,9 @@ class TofParser:
         width = 1
         width_unresolved = False
         bus = None
+        role = None
+        interface_type = None
+        modport = None
         while t.peek() is not None:
             tok = t.next()
             if tok.startswith("[") and tok.endswith("]") and ":" in tok:
@@ -421,6 +455,14 @@ class TofParser:
                 width_unresolved = True
             elif tok == "bus":
                 bus = _unquote(t.next())
+            elif tok == "role":
+                role = _unquote(t.next())
+            elif tok == "interface":
+                iface = _unquote(t.next())
+                if "." in iface:
+                    interface_type, modport = iface.split(".", 1)
+                else:
+                    interface_type, modport = iface, None
             else:
                 raise TofParseError(line_no, f"unexpected port attribute '{tok}'")
         port = Port(
@@ -429,6 +471,9 @@ class TofParser:
             width=width,
             width_unresolved=width_unresolved,
             bus=bus,
+            role=role,
+            interface_type=interface_type,
+            modport=modport,
             source=self._prov(sources),
         )
         (ip.ports if ip is not None else soc.wrapper_ports).append(port)
@@ -486,6 +531,8 @@ class TofParser:
         reset = None
         sw = AccessType.RW
         hw = AccessType.NA
+        alias_of = None
+        broadcast_to = None
         while t.peek() is not None:
             attr = t.next()
             if attr == "reset":
@@ -494,6 +541,10 @@ class TofParser:
                 sw = self._access(line_no, t.next())
             elif attr == "hw":
                 hw = self._access(line_no, t.next())
+            elif attr == "alias_of":
+                alias_of = _unquote(t.next())
+            elif attr == "broadcast_to":
+                broadcast_to = _unquote(t.next())
             else:
                 raise TofParseError(line_no, f"unexpected field attribute '{attr}'")
         return Field(
@@ -503,6 +554,8 @@ class TofParser:
             reset=reset,
             sw_access=sw,
             hw_access=hw,
+            alias_of=alias_of,
+            broadcast_to=broadcast_to,
             source=self._prov(sources),
         )
 
@@ -513,16 +566,24 @@ class TofParser:
         name = _unquote(t.next())
         value = _parse_hex(line_no, t.next())
         description = None
-        if t.peek() is not None:
-            desc_tok = t.next()
-            if _is_quoted(desc_tok):
-                description = _unquote(desc_tok)
+        usage = None
+        while t.peek() is not None:
+            tok = t.next()
+            if _is_quoted(tok) and description is None:
+                description = _unquote(tok)
+            elif tok == "usage":
+                usage_tok = _unquote(t.next())
+                try:
+                    usage = EnumUsage(usage_tok)
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unknown enum usage '{usage_tok}'") from exc
             else:
-                raise TofParseError(line_no, f"unexpected enum attribute '{desc_tok}'")
+                raise TofParseError(line_no, f"unexpected enum attribute '{_unquote(tok)}'")
         return Enumeration(
             name=name,
             value=value,
             description=description,
+            usage=usage,
             source=self._prov(sources) if sources else None,
         )
 
@@ -772,6 +833,265 @@ class TofParser:
                 )
             )
 
+    # -- protocol, blocks, files, clocks, modes, extensions -------------------
+
+    def _parse_protocol(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("protocol")
+        name = _unquote(t.next())
+        if t.peek() is not None:
+            raise TofParseError(line_no, f"unexpected protocol attribute '{t.peek()}'")
+        _host(ip, soc).protocols.append(Protocol(name=name, source=self._prov(sources)))
+
+    def _parse_signal(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("signal")
+        name = _unquote(t.next())
+        t.expect("protocol")
+        protocol = _unquote(t.next())
+        on_roles: list[ProtocolSignalOn] = []
+        width = None
+        presence = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "on":
+                bus_tok = _unquote(t.next())
+                dir_tok = _unquote(t.next())
+                try:
+                    bus_dir = BusDirection(bus_tok)
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unknown bus direction '{bus_tok}'") from exc
+                try:
+                    port_dir = PortDirection(dir_tok)
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unknown port direction '{dir_tok}'") from exc
+                on_roles.append(ProtocolSignalOn(bus_direction=bus_dir, direction=port_dir))
+            elif attr == "width":
+                width = _parse_int(line_no, t.next())
+            elif attr == "required":
+                presence = SignalPresence.REQUIRED
+            elif attr == "optional":
+                presence = SignalPresence.OPTIONAL
+            else:
+                raise TofParseError(line_no, f"unexpected signal attribute '{attr}'")
+        _host(ip, soc).protocol_signals.append(
+            ProtocolSignal(
+                name=name,
+                protocol=protocol,
+                on=on_roles,
+                width=width,
+                presence=presence,
+                source=self._prov(sources),
+            )
+        )
+
+    def _parse_block(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("block")
+        name = _unquote(t.next())
+        base = None
+        size = None
+        width = None
+        region = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "base":
+                base = _parse_hex(line_no, t.next())
+            elif attr == "size":
+                size = _parse_hex(line_no, t.next())
+            elif attr == "width":
+                width = _parse_int(line_no, t.next())
+            elif attr == "region":
+                region = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected block attribute '{attr}'")
+        _host(ip, soc).blocks.append(
+            RegisterBlock(
+                name=name, base=base, size=size, width=width, region=region, source=self._prov(sources)
+            )
+        )
+
+    def _parse_fileset(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("fileset")
+        name = _unquote(t.next())
+        view = None
+        language = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "view":
+                view = _unquote(t.next())
+            elif attr == "language":
+                language = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected fileset attribute '{attr}'")
+        _host(ip, soc).filesets.append(
+            FileSet(name=name, view=view, language=language, source=self._prov(sources))
+        )
+
+    def _parse_file(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("file")
+        path = _unquote(t.next())
+        t.expect("fileset")
+        fileset = _unquote(t.next())
+        if t.peek() is not None:
+            raise TofParseError(line_no, f"unexpected file attribute '{t.peek()}'")
+        _host(ip, soc).files.append(FileRef(path=path, fileset=fileset, source=self._prov(sources)))
+
+    def _parse_clockdom(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("clockdom")
+        name = _unquote(t.next())
+        t.expect("signals")
+        signals = [s for s in _unquote(t.next()).split(",") if s]
+        if not signals:
+            raise TofParseError(line_no, "clockdom requires at least one signal")
+        module = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "module":
+                module = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected clockdom attribute '{attr}'")
+        _host(ip, soc).clock_domains.append(
+            ClockDomain(name=name, signals=signals, module=module, source=self._prov(sources))
+        )
+
+    def _parse_timing(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("timing")
+        t.expect("port")
+        port = _unquote(t.next())
+        t.expect("clock")
+        clock = _unquote(t.next())
+        t.expect("delay")
+        delay = _parse_int(line_no, t.next())
+        if not 0 <= delay <= 100:
+            raise TofParseError(line_no, "timing delay must be 0-100 percent of clock cycle")
+        edge = None
+        kind = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "edge":
+                edge_tok = _unquote(t.next())
+                try:
+                    edge = TimingEdge(edge_tok)
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unknown timing edge '{edge_tok}'") from exc
+            elif attr == "kind":
+                kind_tok = _unquote(t.next())
+                try:
+                    kind = TimingKind(kind_tok)
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unknown timing kind '{kind_tok}'") from exc
+            else:
+                raise TofParseError(line_no, f"unexpected timing attribute '{attr}'")
+        _host(ip, soc).timings.append(
+            PortTiming(
+                port=port, clock=clock, delay=delay, edge=edge, kind=kind, source=self._prov(sources)
+            )
+        )
+
+    def _parse_mode(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("mode")
+        name = _unquote(t.next())
+        when_field = None
+        when_value = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "when":
+                if when_field is not None:
+                    raise TofParseError(line_no, "mode may have only one when equality")
+                when_field = _parse_field_ref(line_no, t.next())
+                eq = t.next()
+                if eq != "=":
+                    raise TofParseError(
+                        line_no,
+                        f"mode when must be a single equality field:NAME = 0xNN, got '{_unquote(eq)}'",
+                    )
+                when_value = _parse_hex(line_no, t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected mode attribute '{attr}'")
+        _host(ip, soc).modes.append(
+            Mode(name=name, when_field=when_field, when_value=when_value, source=self._prov(sources))
+        )
+
+    def _parse_access(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("access")
+        field = _parse_field_ref(line_no, t.next())
+        t.expect("sw")
+        sw = self._access(line_no, t.next())
+        mode = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "mode":
+                if mode is not None:
+                    raise TofParseError(line_no, "access may have only one mode")
+                mode = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected access attribute '{attr}'")
+        _host(ip, soc).field_accesses.append(
+            FieldAccess(field=field, sw=sw, mode=mode, source=self._prov(sources))
+        )
+
+    def _parse_alias(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("alias")
+        src_name = _parse_field_ref(line_no, t.next())
+        t.expect("of")
+        tgt_name = _parse_field_ref(line_no, t.next())
+        if t.peek() is not None:
+            raise TofParseError(line_no, f"unexpected alias attribute '{t.peek()}'")
+        binds.append(
+            Bind(
+                source=NodeRef(kind=NodeKind.FIELD, name=src_name),
+                target=NodeRef(kind=NodeKind.FIELD, name=tgt_name),
+                trust=BindTrust.CONFIRMED,
+                provenance=sources[0] if sources else None,
+            )
+        )
+        self._pending_aliases.append((src_name, tgt_name))
+
+    def _parse_ext(self, line_no, tokens, sources, ip, soc, binds, findings):
+        t = _Tokens(line_no, "")
+        t.tokens = tokens
+        t.expect("ext")
+        t.expect("vendor")
+        vendor = _unquote(t.next())
+        t.expect("key")
+        key = _unquote(t.next())
+        t.expect("value")
+        value = _scalar_from_token(t.next())
+        if t.peek() is not None:
+            raise TofParseError(line_no, f"unexpected ext attribute '{t.peek()}'")
+        _host(ip, soc).extensions.append(
+            TypedExtension(vendor=vendor, key=key, value=value, source=self._prov(sources))
+        )
+
+    def _apply_pending_aliases(self, ip: IpSnapshot | None, soc: SocSnapshot | None) -> None:
+        registers: list[Register] = []
+        if ip is not None:
+            registers.extend(ip.registers)
+        if soc is not None:
+            registers.extend(soc.registers)
+        for field_name, of_name in self._pending_aliases:
+            field = _lookup_field(registers, field_name)
+            if field is not None:
+                field.alias_of = of_name
+
     # -- binds and findings ---------------------------------------------------
 
     def _parse_bind(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -906,7 +1226,66 @@ def _soc_is_empty(soc: SocSnapshot) -> bool:
         or soc.verification_plan_items
         or soc.address_regions
         or soc.registers
+        or soc.protocols
+        or soc.protocol_signals
+        or soc.blocks
+        or soc.filesets
+        or soc.files
+        or soc.clock_domains
+        or soc.timings
+        or soc.modes
+        or soc.field_accesses
+        or soc.extensions
     )
+
+
+def _host(ip: IpSnapshot | None, soc: SocSnapshot):
+    """Attach a fact to the IP snapshot when present, otherwise the SoC snapshot."""
+    if ip is not None:
+        return ip
+    return soc
+
+
+def _parse_field_ref(line_no: int, token: str) -> str:
+    t = _unquote(token)
+    if not t.startswith("field:"):
+        raise TofParseError(line_no, f"expected field:dotted.name, got '{t}'")
+    name = t[len("field:") :]
+    if not name:
+        raise TofParseError(line_no, "field: reference is missing a name")
+    return name
+
+
+def _lookup_field(registers: list[Register], dotted: str) -> Field | None:
+    if "." not in dotted:
+        matches = [f for r in registers for f in r.fields if f.name == dotted]
+        return matches[0] if len(matches) == 1 else None
+    head, field_name = dotted.rsplit(".", 1)
+    for reg in registers:
+        if reg.qualified_name == head or reg.name == head:
+            found = reg.get_field(field_name)
+            if found is not None:
+                return found
+    return None
+
+
+def _dedupe_binds(binds: list[Bind]) -> list[Bind]:
+    seen: set[tuple] = set()
+    out: list[Bind] = []
+    for bind in binds:
+        key = (
+            bind.source.kind,
+            bind.source.name,
+            bind.target.kind,
+            bind.target.name,
+            bind.value,
+            bind.trust,
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(bind)
+    return out
 
 
 def _looks_int(raw: str) -> bool:

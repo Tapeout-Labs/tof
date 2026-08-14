@@ -12,7 +12,7 @@ bus cfg_apb protocol apb slave base 0x40002000 size 0x0100
 
 port clk_i input @ rtl/dma_top.sv:3
 port rst_ni input @ rtl/dma_top.sv:4
-port src_addr_o output [31:0] bus axi_s @ rtl/dma_top.sv:7
+port src_addr_o output [31:0] bus axi_s role AWADDR @ rtl/dma_top.sv:7
 port dst_addr_o output [31:0] bus axi_s @ rtl/dma_top.sv:8
 port data_o output [63:0] bus axi_s @ rtl/dma_top.sv:9
 port data_i input [63:0] bus axi_s @ rtl/dma_top.sv:10
@@ -23,7 +23,7 @@ register CONTROL offset 0x00000000 reset 0x00000000 block dma_regs @ dma.rdl:15
   field EN [0:0] reset 0x0 sw rw @ dma.rdl:16
   field START [1:1] reset 0x0 sw rw @ dma.rdl:17
   field MODE [3:2] reset 0x0 sw rw @ dma.rdl:18
-    enum SINGLE 0x0 "Single transfer"
+    enum SINGLE 0x0 "Single transfer" usage write
     enum BURST 0x1 "Burst mode"
     enum SCATTER 0x2 "Scatter-gather"
     enum RESERVED 0x3
@@ -35,7 +35,7 @@ register XFER_SIZE offset 0x0000000c reset 0x00000000 block dma_regs @ dma.rdl:3
   field BYTES [15:0] reset 0x0000 sw rw @ dma.rdl:33
 register STATUS offset 0x00000010 reset 0x00000000 block dma_regs @ dma.rdl:37
   field BUSY [0:0] reset 0x0 sw r hw rw @ dma.rdl:38
-  field ERROR [1:1] reset 0x0 sw rw1c hw rw @ dma.rdl:39
+  field ERROR [1:1] reset 0x0 sw rw1c hw rw broadcast_to dma_regs.STATUS.DONE @ dma.rdl:39
   field DONE [2:2] reset 0x0 sw r hw rw @ dma.rdl:40
   field STATE [5:3] reset 0x0 sw r @ dma.rdl:41
     enum IDLE 0x0 "DMA is idle"
@@ -50,10 +50,20 @@ register TX_DATA offset 0x00000100 reset 0x00000000 count 16 stride 4 block dma_
 register RX_DATA offset 0x00000200 reset 0x00000000 count 16 stride 4 block dma_regs @ dma.rdl:55
   field DATA [7:0] reset 0x00 sw r hw rw @ dma.rdl:56
 
+# protocol signal map, address window, and source view
+protocol axi4_lite
+signal AWADDR protocol axi4_lite on master output on slave input required width 32
+block dma_regs.csr base 0x00000000 size 0x00001000 width 32 region dma_regs
+fileset rtl view synthesis language systemverilog
+file rtl/dma_top.sv fileset rtl
+mode SECURE when field:CONTROL.EN = 0x1
+access field:CONTROL.MODE sw r mode SECURE
+
 interrupt completion_irq_o dest plic irq 7 @ rtl/dma_top.sv:12
 interrupt error_irq_o dest plic irq 8 @ rtl/dma_top.sv:13
 
 clock clk_i @ rtl/dma_top.sv:3
+clockdom clk_i signals src_addr_o,dst_addr_o,data_o module dma_top
 reset rst_ni polarity active_low @ rtl/dma_top.sv:4
 
 param DATA_WIDTH value 64 @ rtl/dma_top.sv:1
@@ -72,6 +82,8 @@ irqmap completion_irq_o irq 7 @ soc/interrupts.yaml:14
 irqmap error_irq_o irq 8 @ soc/interrupts.yaml:15
 
 region dma_regs base 0x40000000 size 0x00001000 owner dma @ soc/address_map.yaml:8
+
+alias field:dma_regs.CONTROL.START of field:dma_regs.CONTROL.EN
 
 bind field:dma_regs.CONTROL.EN -> define:DMA_CONTROL_EN_MASK value 0x00000001 confirmed
 bind register:dma_regs.CONTROL -> define:DMA_CONTROL_OFFSET value 0x00000000 confirmed

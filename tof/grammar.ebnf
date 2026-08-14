@@ -12,8 +12,9 @@
  *   3. Machines    — deterministic grammar, hand-written recursive-descent parser
  *
  * Design rules (deliberate, do not "optimize" them away):
- *   - ONE fact per line. The only permitted nesting is `field` under `register`
- *     (exactly one level, two-space indent).
+ *   - ONE fact per line. Permitted nesting is `field` under `register`
+ *     (exactly two-space indent) AND `enum` under `field` (exactly four-space
+ *     indent). No other nesting.
  *   - Full keywords, never dictionary codes. LLM tokenizers price "register"
  *     and "R" identically; abbreviations only destroy readability.
  *   - Optional attributes are keyword-prefixed and order-fixed, so a statement
@@ -50,6 +51,17 @@ statement      = module_stmt
                | register_stmt
                | field_stmt
                | enum_stmt
+               | protocol_stmt
+               | signal_stmt
+               | block_stmt
+               | fileset_stmt
+               | file_stmt
+               | clockdom_stmt
+               | timing_stmt
+               | mode_stmt
+               | access_stmt
+               | alias_stmt
+               | ext_stmt
                | interrupt_stmt
                | clock_stmt
                | reset_stmt
@@ -77,7 +89,7 @@ module_stmt    = "module" , WS , identifier ,
                  [ src ] , NL ;
 
 bus_interface_stmt = "bus" , WS , identifier ,
-                 WS , "protocol" , WS , atom ,              (* "axi4_lite", "apb", "ahb", etc *)
+                 WS , "protocol" , WS , atom ,              (* axi4_lite or "AXI4-Lite"; not a VLNV *)
                  WS , bus_direction ,                        (* "slave" | "master" | "system" *)
                  [ WS , "base" , WS , hex_number ] ,        (* address base for slave *)
                  [ WS , "size" , WS , hex_number ] ,        (* address range *)
@@ -88,6 +100,8 @@ bus_direction  = "slave" | "master" | "system" ;
 port_stmt      = "port" , WS , identifier , WS , direction ,
                  [ WS , bitrange ] ,                      (* omitted for 1-bit ports *)
                  [ WS , "bus" , WS , identifier ] ,       (* which bus interface this port belongs to *)
+                 [ WS , "role" , WS , identifier ] ,      (* logical protocol signal this port maps to *)
+                 [ WS , "interface" , WS , identifier , [ "." , identifier ] ] , (* SV interface.modport *)
                  [ WS , "unresolved" ] ,                  (* width could not be evaluated *)
                  [ src ] , NL ;
 
@@ -108,16 +122,71 @@ field_stmt     = FIELD_INDENT , "field" , WS , identifier , WS , bitrange ,
                  [ WS , "reset" , WS , hex_number ] ,
                  [ WS , "sw" , WS , access ] ,
                  [ WS , "hw" , WS , access ] ,
+                 [ WS , "alias_of" , WS , dotted_name ] ,      (* same bits as another field *)
+                 [ WS , "broadcast_to" , WS , dotted_name ] ,  (* a write here also writes there *)
                  [ src ] , NL ;
 
 (* enum values appear indented four spaces under their field *)
 enum_stmt      = ENUM_INDENT , "enum" , WS , identifier , WS , hex_number ,
                  [ WS , quoted_string ] ,                 (* description *)
+                 [ WS , "usage" , WS , ( "read" | "write" | "read_write" ) ] ,
                  [ src ] , NL ;
 
 ENUM_INDENT    = "    " ;                                  (* four spaces — under the field's two-space indent *)
 
 access         = "rw1c" | "rw1s" | "rw0c" | "rw" | "r" | "w" | "na" ;
+
+(* ------------------------------------------------------------------ *)
+(* Protocol maps, address blocks, files, clocks, modes, extensions     *)
+(* ------------------------------------------------------------------ *)
+
+protocol_stmt  = "protocol" , WS , identifier , [ src ] , NL ;
+
+signal_stmt    = "signal" , WS , identifier ,
+                 WS , "protocol" , WS , identifier ,
+                 { WS , "on" , WS , bus_direction , WS , direction } ,
+                 [ WS , "width" , WS , INTEGER ] ,
+                 [ WS , "required" | WS , "optional" ] , [ src ] , NL ;
+
+block_stmt     = "block" , WS , dotted_name ,
+                 [ WS , "base" , WS , hex_number ] ,
+                 [ WS , "size" , WS , hex_number ] ,
+                 [ WS , "width" , WS , INTEGER ] ,
+                 [ WS , "region" , WS , identifier ] , [ src ] , NL ;
+
+fileset_stmt   = "fileset" , WS , identifier ,
+                 [ WS , "view" , WS , atom ] ,
+                 [ WS , "language" , WS , atom ] , [ src ] , NL ;
+
+file_stmt      = "file" , WS , path , WS , "fileset" , WS , identifier , [ src ] , NL ;
+
+clockdom_stmt  = "clockdom" , WS , identifier ,
+                 WS , "signals" , WS , name_list ,
+                 [ WS , "module" , WS , identifier ] , [ src ] , NL ;
+
+timing_stmt    = "timing" , WS , "port" , WS , identifier ,
+                 WS , "clock" , WS , identifier ,
+                 WS , "delay" , WS , INTEGER ,            (* percent of clock cycle, 0-100 *)
+                 [ WS , "edge" , WS , ( "rise" | "fall" ) ] ,
+                 [ WS , "kind" , WS , ( "min" | "max" ) ] , [ src ] , NL ;
+
+mode_stmt      = "mode" , WS , identifier ,
+                 [ WS , "when" , WS , "field" , ":" , dotted_name , WS , "=" , WS , hex_number ] ,
+                 [ src ] , NL ;
+
+access_stmt    = "access" , WS , "field" , ":" , dotted_name ,
+                 WS , "sw" , WS , access ,
+                 [ WS , "mode" , WS , identifier ] ,
+                 [ src ] , NL ;
+
+(* alias_stmt also appends a confirmed field→field bind so the graph has one relationship type. *)
+alias_stmt     = "alias" , WS , "field" , ":" , dotted_name ,
+                 WS , "of" , WS , "field" , ":" , dotted_name ,
+                 [ src ] , NL ;
+
+ext_stmt       = "ext" , WS , "vendor" , WS , identifier ,
+                 WS , "key" , WS , identifier ,
+                 WS , "value" , WS , atom , [ src ] , NL ;
 
 interrupt_stmt = "interrupt" , WS , identifier ,
                  [ WS , "width" , WS , INTEGER ] ,        (* default 1 *)
@@ -195,7 +264,8 @@ node_ref       = node_kind , ":" , dotted_name ;
 
 node_kind      = "register" | "field" | "port" | "interrupt" | "reset"
                | "clock" | "param" | "define" | "assertion" | "region"
-               | "wrapper" | "vplan" | "signal" ;
+               | "wrapper" | "vplan" | "signal"
+               | "bus" | "protocol" | "mode" | "fileset" | "block" | "file" ;
 
 trust_tier     = "confirmed" | "proposed" ;
 
