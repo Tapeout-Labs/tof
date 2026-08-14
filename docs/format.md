@@ -260,7 +260,7 @@ mode <name> [when field:<dotted.name> = <hex>] [@ source]
 
 A named operating mode. The optional `when` clause is a single resolved equality, not
 an XPath or boolean expression. If the condition is not `field:NAME = 0xNN`, the parse
-fails.
+fails. A second `when` on the same line also fails. Do not last-win.
 
 #### access
 

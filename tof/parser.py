@@ -1010,6 +1010,8 @@ class TofParser:
         while t.peek() is not None:
             attr = t.next()
             if attr == "when":
+                if when_field is not None:
+                    raise TofParseError(line_no, "mode may have only one when equality")
                 when_field = _parse_field_ref(line_no, t.next())
                 eq = t.next()
                 if eq != "=":
@@ -1035,6 +1037,8 @@ class TofParser:
         while t.peek() is not None:
             attr = t.next()
             if attr == "mode":
+                if mode is not None:
+                    raise TofParseError(line_no, "access may have only one mode")
                 mode = _unquote(t.next())
             else:
                 raise TofParseError(line_no, f"unexpected access attribute '{attr}'")

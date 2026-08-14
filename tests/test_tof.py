@@ -604,8 +604,10 @@ def test_example_file_parses():
     assert len(doc.ip.modes) == 1
     assert len(doc.ip.field_accesses) == 1
     start = doc.ip.get_register("CONTROL").get_field("START")
-    assert start.broadcast_to == "dma_regs.CONTROL.EN"
+    assert start.broadcast_to is None
     assert start.alias_of == "dma_regs.CONTROL.EN"
+    error = doc.ip.get_register("STATUS").get_field("ERROR")
+    assert error.broadcast_to == "dma_regs.STATUS.DONE"
 
 
 def test_comments_and_blank_lines_ignored():
@@ -1148,6 +1150,10 @@ def test_mode_when_junk_expression_fails():
         parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK == 0x1\n")
     with pytest.raises(TofParseError):
         parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK != 0x0\n")
+    with pytest.raises(TofParseError, match="only one when"):
+        parse_tapeout(
+            "tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK = 0x1 when field:CONTROL.EN = 0x1\n"
+        )
 
 
 def test_mode_without_when_roundtrip():

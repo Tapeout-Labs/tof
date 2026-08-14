@@ -21,7 +21,7 @@ port error_irq_o output @ rtl/dma_top.sv:13
 
 register CONTROL offset 0x00000000 reset 0x00000000 block dma_regs @ dma.rdl:15
   field EN [0:0] reset 0x0 sw rw @ dma.rdl:16
-  field START [1:1] reset 0x0 sw rw broadcast_to dma_regs.CONTROL.EN @ dma.rdl:17
+  field START [1:1] reset 0x0 sw rw @ dma.rdl:17
   field MODE [3:2] reset 0x0 sw rw @ dma.rdl:18
     enum SINGLE 0x0 "Single transfer" usage write
     enum BURST 0x1 "Burst mode"
@@ -35,7 +35,7 @@ register XFER_SIZE offset 0x0000000c reset 0x00000000 block dma_regs @ dma.rdl:3
   field BYTES [15:0] reset 0x0000 sw rw @ dma.rdl:33
 register STATUS offset 0x00000010 reset 0x00000000 block dma_regs @ dma.rdl:37
   field BUSY [0:0] reset 0x0 sw r hw rw @ dma.rdl:38
-  field ERROR [1:1] reset 0x0 sw rw1c hw rw @ dma.rdl:39
+  field ERROR [1:1] reset 0x0 sw rw1c hw rw broadcast_to dma_regs.STATUS.DONE @ dma.rdl:39
   field DONE [2:2] reset 0x0 sw r hw rw @ dma.rdl:40
   field STATE [5:3] reset 0x0 sw r @ dma.rdl:41
     enum IDLE 0x0 "DMA is idle"
