@@ -5,8 +5,9 @@ Version: 1
 ## Overview
 
 A `.tapeout` file is a line-oriented, plain-text representation of hardware integration
-data. It normalizes registers, ports, interrupts, firmware defines, and review findings
-into a single flat format suitable for version control, LLM consumption, and machine parsing.
+data. It normalizes registers, ports, interrupts, firmware defines, protocol maps, and
+review findings into a single flat format suitable for version control, LLM consumption,
+and machine parsing.
 
 The format is defined by the EBNF grammar at `tof/grammar.ebnf`. This document provides
 a human-readable specification of the same rules.
@@ -80,12 +81,15 @@ Ports belonging to this bus reference it via the `bus` attribute.
 #### port
 
 ```
-port <name> <direction> [<bitrange>] [bus <bus_name>] [unresolved] [@ source]
+port <name> <direction> [<bitrange>] [bus <bus_name>] [role <logical>] [interface <type>[.<modport>]] [unresolved] [@ source]
 ```
 
 Direction is one of: `input`, `output`, `inout`.
 Bitrange gives the vector width (omitted for single-bit ports).
 `bus` names which bus interface this port belongs to (must match a declared `bus` statement).
+`role` names the logical protocol signal this port maps to (for example `AWVALID`).
+`interface` names a SystemVerilog interface type, with an optional `.modport` suffix:
+`port foo input interface axi_if.master`.
 `unresolved` marks ports whose width could not be statically evaluated.
 
 #### register
@@ -103,21 +107,24 @@ elements, `stride` is the byte distance between consecutive elements. For exampl
 #### field
 
 ```
-  field <name> <bitrange> [reset <hex>] [sw <access>] [hw <access>] [@ source]
+  field <name> <bitrange> [reset <hex>] [sw <access>] [hw <access>] [alias_of <dotted.name>] [broadcast_to <dotted.name>] [@ source]
 ```
 
 Must be indented exactly two spaces and must follow a `register` statement.
 Access is one of: `rw`, `r`, `w`, `rw1c`, `rw1s`, `rw0c`, `na`.
+`alias_of` records that this field is the same bits as another field.
+`broadcast_to` records that a write here also writes the named field.
 
 #### enum
 
 ```
-    enum <name> <hex_value> ["description"] [@ source]
+    enum <name> <hex_value> ["description"] [usage <read|write|read_write>] [@ source]
 ```
 
 Must be indented exactly four spaces and must follow a `field` statement.
 Declares a named value within the field (state machine states, mode selectors, etc).
 The description is an optional quoted string explaining the value's meaning.
+`usage` is optional and records whether the name applies on read, write, or both.
 
 Example:
 ```
@@ -180,6 +187,109 @@ module <name> [ports <int>] [registers <int>] [interrupts <int>] [@ source]
 
 Informational summary line. The authoritative facts are individual statements.
 
+#### protocol
+
+```
+protocol <name> [@ source]
+```
+
+Names a bus protocol. Logical signals belonging to it are listed with `signal`.
+
+#### signal
+
+```
+signal <name> protocol <protocol> [on <slave|master|system> <input|output|inout>]... [width <int>] [required|optional] [@ source]
+```
+
+A logical protocol signal and its direction on each bus role. Example:
+
+```
+protocol axi4_lite
+signal AWVALID protocol axi4_lite on master output on slave input required
+port awvalid_i input bus axi_s role AWVALID
+```
+
+The `role` on `port` is the physical map. There is no second abstraction document.
+
+#### block
+
+```
+block <dotted.name> [base <hex>] [size <hex>] [width <int>] [region <name>] [@ source]
+```
+
+A named address window. Nesting is a dotted name (`dma_regs.csr`), not nested XML.
+
+#### fileset
+
+```
+fileset <name> [view <atom>] [language <atom>] [@ source]
+```
+
+A named group of source files for one view (for example `synthesis` or `dv`).
+
+#### file
+
+```
+file <path> fileset <name> [@ source]
+```
+
+A file that belongs to a fileset. Path may be a bareword or a quoted string.
+
+#### clockdom
+
+```
+clockdom <clock> signals <name,name,...> [module <name>] [@ source]
+```
+
+Signals that share a clock. The statement name is the clock.
+
+#### timing
+
+```
+timing port <name> clock <name> delay <int> [edge <rise|fall>] [kind <min|max>] [@ source]
+```
+
+Port delay as a **percent of the named clock's cycle** (integer 0–100). This is not SDC
+and does not encode setup/hold in nanoseconds. Values outside 0–100 fail the parse.
+
+#### mode
+
+```
+mode <name> [when field:<dotted.name> = <hex>] [@ source]
+```
+
+A named operating mode. The optional `when` clause is a single resolved equality, not
+an XPath or boolean expression. If the condition is not `field:NAME = 0xNN`, the parse
+fails.
+
+#### access
+
+```
+access field:<dotted.name> sw <access> [mode <name>] [@ source]
+```
+
+Software access for a field, optionally under a named mode. Use this when a field has
+more than one access policy. Do not duplicate the field line.
+
+#### alias
+
+```
+alias field:<dotted.name> of field:<dotted.name> [@ source]
+```
+
+Field identity: the first field is the same bits as the second. The parser also appends
+a `confirmed` `bind field:A -> field:B` so the graph has one relationship type, and sets
+`Field.alias_of` when the field is present in the document.
+
+#### ext
+
+```
+ext vendor <name> key <name> value <atom> [@ source]
+```
+
+A typed vendor key/value. Never nested XML. If a fact is worth recording, prefer a real
+keyword; use `ext` only for typed atoms that have no statement of their own.
+
 ### SoC Integration Facts
 
 #### connection
@@ -240,7 +350,11 @@ bind <node_ref> -> <node_ref> [value <hex>] [confidence <float>] [confirmed|prop
 
 A `node_ref` has the form `<kind>:<dotted.name>` where kind is one of:
 `register`, `field`, `port`, `interrupt`, `reset`, `clock`, `param`, `define`,
-`assertion`, `region`, `wrapper`, `vplan`, `signal`.
+`assertion`, `region`, `wrapper`, `vplan`, `signal`, `bus`, `protocol`, `mode`,
+`fileset`, `block`, `file`.
+
+Bind is the only relationship verb. Bus-to-bus links are `bind bus:a -> bus:b`.
+There is no `connect` statement.
 
 Trust tiers:
 - `confirmed` — deterministic structural evidence (default)
@@ -268,6 +382,9 @@ New statement types can be added by:
 
 Existing parsers must reject unknown keywords with a clear error (not silently skip).
 This ensures forward-incompatible changes are caught immediately.
+
+Format version remains `tapeout 1`. New statements are additive and optional. Files that
+omit them still parse.
 
 ## Canonical Form
 
