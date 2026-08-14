@@ -30,22 +30,38 @@ from tof.models import (
     AddressRegion,
     AssertionRef,
     Clock,
+    ClockDomain,
     ConnectionStyle,
+    Enumeration,
+    EnumUsage,
     Field,
+    FieldAccess,
+    FileRef,
+    FileSet,
     FirmwareDefine,
     Interrupt,
     InterruptMapping,
     IpInstance,
     IpSnapshot,
+    Mode,
     ModuleInstantiation,
     Parameter,
     Port,
     PortConnection,
     PortDirection,
+    PortTiming,
+    Protocol,
+    ProtocolSignal,
+    ProtocolSignalOn,
     Register,
+    RegisterBlock,
     Reset,
     ResetPolarity,
+    SignalPresence,
     SocSnapshot,
+    TimingEdge,
+    TimingKind,
+    TypedExtension,
     VerificationPlanItem,
 )
 
@@ -577,8 +593,19 @@ def test_example_file_parses():
     assert doc.ip is not None
     assert len(doc.ip.registers) == 7
     assert len(doc.findings) == 5
-    assert len(doc.binds) == 3
+    assert len(doc.binds) == 4
     assert len(doc.ip.bus_interfaces) == 2
+    assert len(doc.ip.protocols) == 1
+    assert len(doc.ip.protocol_signals) == 1
+    assert len(doc.ip.blocks) == 1
+    assert len(doc.ip.filesets) == 1
+    assert len(doc.ip.files) == 1
+    assert len(doc.ip.clock_domains) == 1
+    assert len(doc.ip.modes) == 1
+    assert len(doc.ip.field_accesses) == 1
+    start = doc.ip.get_register("CONTROL").get_field("START")
+    assert start.broadcast_to == "dma_regs.CONTROL.EN"
+    assert start.alias_of == "dma_regs.CONTROL.EN"
 
 
 def test_comments_and_blank_lines_ignored():
@@ -919,3 +946,370 @@ def test_crlf_line_endings_parse():
     assert doc.ip is not None
     assert len(doc.ip.ports) == 1
     assert doc.ip.ports[0].name == "clk"
+
+
+# ---------------------------------------------------------------------------
+# Protocol, signal, port role / interface
+# ---------------------------------------------------------------------------
+
+
+def test_protocol_and_signal_roundtrip():
+    from tof.models import BusDirection
+
+    snap = IpSnapshot(
+        name="dma",
+        protocols=[Protocol(name="axi4_lite", source=_prov())],
+        protocol_signals=[
+            ProtocolSignal(
+                name="AWVALID",
+                protocol="axi4_lite",
+                on=[
+                    ProtocolSignalOn(bus_direction=BusDirection.MASTER, direction=PortDirection.OUTPUT),
+                    ProtocolSignalOn(bus_direction=BusDirection.SLAVE, direction=PortDirection.INPUT),
+                ],
+                width=1,
+                presence=SignalPresence.REQUIRED,
+                source=_prov(),
+            ),
+            ProtocolSignal(
+                name="BREADY",
+                protocol="axi4_lite",
+                on=[ProtocolSignalOn(bus_direction=BusDirection.SLAVE, direction=PortDirection.OUTPUT)],
+                presence=SignalPresence.OPTIONAL,
+                source=_prov(),
+            ),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    assert [p.name for p in doc.ip.protocols] == ["axi4_lite"]
+    by_name = {s.name: s for s in doc.ip.protocol_signals}
+    assert by_name["AWVALID"].protocol == "axi4_lite"
+    assert by_name["AWVALID"].width == 1
+    assert by_name["AWVALID"].presence == SignalPresence.REQUIRED
+    assert [(r.bus_direction, r.direction) for r in by_name["AWVALID"].on] == [
+        (BusDirection.MASTER, PortDirection.OUTPUT),
+        (BusDirection.SLAVE, PortDirection.INPUT),
+    ]
+    assert by_name["BREADY"].presence == SignalPresence.OPTIONAL
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_port_role_and_interface_roundtrip():
+    snap = IpSnapshot(
+        name="dma",
+        ports=[
+            Port(
+                name="awvalid_i",
+                direction=PortDirection.INPUT,
+                bus="axi_s",
+                role="AWVALID",
+                interface_type="axi_if",
+                modport="slave",
+                source=_prov(),
+            ),
+            Port(
+                name="foo",
+                direction=PortDirection.OUTPUT,
+                width=32,
+                interface_type="axi_if",
+                source=_prov(),
+            ),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    by_name = {p.name: p for p in doc.ip.ports}
+    assert by_name["awvalid_i"].role == "AWVALID"
+    assert by_name["awvalid_i"].interface_type == "axi_if"
+    assert by_name["awvalid_i"].modport == "slave"
+    assert by_name["awvalid_i"].bus == "axi_s"
+    assert by_name["foo"].interface_type == "axi_if"
+    assert by_name["foo"].modport is None
+    text = emit_ip(snap)
+    assert "interface axi_if.slave" in text
+    assert "interface axi_if\n" in text or "interface axi_if " in text
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_port_interface_parse_inline():
+    text = "tapeout 1\nip dma\n\nport foo input interface axi_if.master\n"
+    doc = parse_tapeout(text)
+    port = doc.ip.ports[0]
+    assert port.interface_type == "axi_if"
+    assert port.modport == "master"
+
+
+# ---------------------------------------------------------------------------
+# Register block, fileset, file, clockdom, timing, ext
+# ---------------------------------------------------------------------------
+
+
+def test_block_fileset_clockdom_timing_ext_roundtrip():
+    snap = IpSnapshot(
+        name="dma",
+        blocks=[
+            RegisterBlock(name="dma_regs.csr", base=0x0, size=0x1000, width=32, region="dma_regs", source=_prov()),
+        ],
+        filesets=[FileSet(name="rtl", view="synthesis", language="systemverilog", source=_prov())],
+        files=[FileRef(path="rtl/dma_top.sv", fileset="rtl", source=_prov())],
+        clock_domains=[
+            ClockDomain(name="clk_i", signals=["src_addr_o", "dst_addr_o", "data_o"], module="dma_top", source=_prov()),
+        ],
+        timings=[
+            PortTiming(
+                port="data_i",
+                clock="clk_i",
+                delay=40,
+                edge=TimingEdge.RISE,
+                kind=TimingKind.MAX,
+                source=_prov(),
+            ),
+        ],
+        extensions=[
+            TypedExtension(vendor="tapeout", key="irq_identity", value="controller_connectivity", source=_prov()),
+            TypedExtension(vendor="tapeout", key="priority", value=3, source=_prov()),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    block = doc.ip.blocks[0]
+    assert block.name == "dma_regs.csr"
+    assert block.base == 0x0
+    assert block.size == 0x1000
+    assert block.width == 32
+    assert block.region == "dma_regs"
+    assert doc.ip.filesets[0].view == "synthesis"
+    assert doc.ip.filesets[0].language == "systemverilog"
+    assert doc.ip.files[0].path == "rtl/dma_top.sv"
+    assert doc.ip.files[0].fileset == "rtl"
+    assert doc.ip.clock_domains[0].signals == ["src_addr_o", "dst_addr_o", "data_o"]
+    assert doc.ip.clock_domains[0].module == "dma_top"
+    timing = doc.ip.timings[0]
+    assert timing.port == "data_i"
+    assert timing.clock == "clk_i"
+    assert timing.delay == 40
+    assert timing.edge == TimingEdge.RISE
+    assert timing.kind == TimingKind.MAX
+    by_key = {e.key: e.value for e in doc.ip.extensions}
+    assert by_key["irq_identity"] == "controller_connectivity"
+    assert by_key["priority"] == 3 and isinstance(by_key["priority"], int)
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_timing_delay_bounds():
+    parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 0\n")
+    parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 100\n")
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 101\n")
+    assert "0-100" in str(exc.value)
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 101\n")
+    assert exc.value.line_no == 4
+
+
+def test_timing_delay_negative_fails():
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay -1\n")
+
+
+# ---------------------------------------------------------------------------
+# Mode, access, alias, enum usage, field alias/broadcast
+# ---------------------------------------------------------------------------
+
+
+def test_mode_when_equality_roundtrip():
+    snap = IpSnapshot(
+        name="dma",
+        modes=[Mode(name="SECURE", when_field="CONTROL.LOCK", when_value=0x1, source=_prov())],
+        field_accesses=[
+            FieldAccess(field="CONTROL.KEY", sw=AccessType.RW, mode="SECURE", source=_prov()),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    mode = doc.ip.modes[0]
+    assert mode.name == "SECURE"
+    assert mode.when_field == "CONTROL.LOCK"
+    assert mode.when_value == 0x1
+    access = doc.ip.field_accesses[0]
+    assert access.field == "CONTROL.KEY"
+    assert access.sw == AccessType.RW
+    assert access.mode == "SECURE"
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_mode_when_junk_expression_fails():
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK > 0x1\n")
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when CONTROL.LOCK = 0x1\n")
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK == 0x1\n")
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK != 0x0\n")
+
+
+def test_mode_without_when_roundtrip():
+    snap = IpSnapshot(name="dma", modes=[Mode(name="DEBUG", source=_prov())])
+    doc = parse_tapeout(emit_ip(snap))
+    assert doc.ip.modes[0].name == "DEBUG"
+    assert doc.ip.modes[0].when_field is None
+    assert doc.ip.modes[0].when_value is None
+
+
+def test_alias_stmt_lowers_to_bind():
+    text = """\
+tapeout 1
+ip dma
+
+register CTRL offset 0x0
+  field EN [0:0] sw rw
+  field SHADOW [1:1] sw r
+alias field:CTRL.SHADOW of field:CTRL.EN
+"""
+    doc = parse_tapeout(text)
+    assert len(doc.binds) == 1
+    bind = doc.binds[0]
+    assert bind.source.kind == NodeKind.FIELD
+    assert bind.source.name == "CTRL.SHADOW"
+    assert bind.target.kind == NodeKind.FIELD
+    assert bind.target.name == "CTRL.EN"
+    assert bind.trust == BindTrust.CONFIRMED
+    shadow = doc.ip.registers[0].get_field("SHADOW")
+    assert shadow is not None
+    assert shadow.alias_of == "CTRL.EN"
+    c1 = emit_document(doc)
+    doc2 = parse_tapeout(c1)
+    assert doc2.ip.registers[0].get_field("SHADOW").alias_of == "CTRL.EN"
+    assert any(
+        b.source.name.endswith("SHADOW") and b.target.name.endswith("EN") for b in doc2.binds
+    )
+    assert emit_document(doc2) == c1
+
+
+def test_field_alias_of_and_broadcast_to_roundtrip():
+    snap = IpSnapshot(
+        name="dma",
+        registers=[
+            Register(
+                name="CTRL",
+                offset=0x0,
+                source=_prov(),
+                fields=[
+                    Field(name="EN", lsb=0, width=1, reset=0, sw_access=AccessType.RW, source=_prov()),
+                    Field(
+                        name="SHADOW",
+                        lsb=1,
+                        width=1,
+                        reset=0,
+                        sw_access=AccessType.RO,
+                        alias_of="CTRL.EN",
+                        source=_prov(),
+                    ),
+                    Field(
+                        name="IRQ_SET",
+                        lsb=2,
+                        width=1,
+                        reset=0,
+                        sw_access=AccessType.RW1S,
+                        broadcast_to="CTRL.EN",
+                        source=_prov(),
+                    ),
+                ],
+            ),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    fields = {f.name: f for f in doc.ip.registers[0].fields}
+    assert fields["SHADOW"].alias_of == "CTRL.EN"
+    assert fields["IRQ_SET"].broadcast_to == "CTRL.EN"
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_enum_usage_roundtrip():
+    snap = IpSnapshot(
+        name="dma",
+        registers=[
+            Register(
+                name="STATUS",
+                offset=0x4,
+                source=_prov(),
+                fields=[
+                    Field(
+                        name="STATE",
+                        lsb=0,
+                        width=2,
+                        reset=0,
+                        sw_access=AccessType.RO,
+                        source=_prov(),
+                        enumerations=[
+                            Enumeration(name="IDLE", value=0x0, description="idle", usage=EnumUsage.READ),
+                            Enumeration(name="GO", value=0x1, usage=EnumUsage.WRITE),
+                            Enumeration(name="BOTH", value=0x2, usage=EnumUsage.READ_WRITE),
+                        ],
+                    ),
+                ],
+            ),
+        ],
+    )
+    doc = parse_tapeout(emit_ip(snap))
+    by_name = {e.name: e for e in doc.ip.registers[0].fields[0].enumerations}
+    assert by_name["IDLE"].usage == EnumUsage.READ
+    assert by_name["GO"].usage == EnumUsage.WRITE
+    assert by_name["BOTH"].usage == EnumUsage.READ_WRITE
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+# ---------------------------------------------------------------------------
+# New node kinds on bind
+# ---------------------------------------------------------------------------
+
+
+def test_bind_bus_node_kind():
+    doc = parse_tapeout("tapeout 1\nip dma\n\nbind bus:axi_s -> bus:noc_m0 confirmed\n")
+    assert doc.binds[0].source.kind == NodeKind.BUS
+    assert doc.binds[0].source.name == "axi_s"
+    assert doc.binds[0].target.kind == NodeKind.BUS
+    assert doc.binds[0].target.name == "noc_m0"
+
+
+def test_bind_new_node_kinds_parse():
+    kinds = ("protocol", "mode", "fileset", "block", "file")
+    for kind in kinds:
+        doc = parse_tapeout(f"tapeout 1\nip dma\n\nbind {kind}:a -> {kind}:b\n")
+        assert doc.binds[0].source.kind.value == kind
+        assert doc.binds[0].target.kind.value == kind
+
+
+def test_connect_and_map_keywords_fail():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\nconnect bus:a -> bus:b\n")
+    assert "unknown statement" in str(exc.value)
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\nmap protocol:axi4_lite AWVALID -> port:awvalid_i\n")
+    assert "unknown statement" in str(exc.value)
+
+
+def test_soc_new_facts_roundtrip():
+    soc = SocSnapshot(
+        protocols=[Protocol(name="apb", source=_prov())],
+        filesets=[FileSet(name="fw", view="firmware", language="c", source=_prov())],
+        files=[FileRef(path="fw/dma_regs.h", fileset="fw", source=_prov())],
+        extensions=[TypedExtension(vendor="soc", key="chip", value="top", source=_prov())],
+    )
+    doc = parse_tapeout(emit_soc(soc, name="chip"))
+    assert doc.soc.protocols[0].name == "apb"
+    assert doc.soc.filesets[0].language == "c"
+    assert doc.soc.files[0].path == "fw/dma_regs.h"
+    assert doc.soc.extensions[0].value == "top"
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_new_statements_unknown_keyword_still_fails():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\ngenerator foo\n")
+    assert "unknown statement" in str(exc.value)
