@@ -63,7 +63,23 @@ def _escape(value: str) -> str:
 
 
 def _quote(value: str) -> str:
-    """Quote a value if it contains whitespace or a double quote; otherwise emit bare."""
+    """Quote an atom that would not survive as one unquoted tokenizer token.
+
+    IEEE busType names contain hyphens (`AXI4-Lite`). The parser `_unquote`s protocol
+    and name slots, so canonical emit quotes those. Dotted names (`axi_if.slave`) and
+    comma lists stay bare — they are already one token and match the grammar.
+    """
+    if value == "" or any(c in value for c in ' \t"@-'):
+        return f'"{_escape(value)}"'
+    return value
+
+
+def _quote_path(value: str) -> str:
+    """Quote a source path only when whitespace, quotes, or @ would split the token.
+
+    `@ path:line` is one tokenizer token. Quoting a hyphenated path would emit
+    `@ "dma-upgrade.sv":1` (three tokens) and the parser would see a stray `@`.
+    """
     if value == "" or any(c in value for c in ' \t"@'):
         return f'"{_escape(value)}"'
     return value
@@ -80,8 +96,8 @@ def _src(prov: Provenance | None) -> str:
     if ":" in prov.artifact:
         return f" @ {_quote_always(prov.artifact)}"
     if prov.line is not None:
-        return f" @ {_quote(prov.artifact)}:{prov.line}"
-    return f" @ {_quote(prov.artifact)}"
+        return f" @ {_quote_path(prov.artifact)}:{prov.line}"
+    return f" @ {_quote_path(prov.artifact)}"
 
 
 def _emit_scalar(value: float | str) -> str:

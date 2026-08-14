@@ -89,7 +89,7 @@ module_stmt    = "module" , WS , identifier ,
                  [ src ] , NL ;
 
 bus_interface_stmt = "bus" , WS , identifier ,
-                 WS , "protocol" , WS , atom ,              (* "axi4_lite", "apb", "ahb", etc *)
+                 WS , "protocol" , WS , atom ,              (* axi4_lite or "AXI4-Lite"; not a VLNV *)
                  WS , bus_direction ,                        (* "slave" | "master" | "system" *)
                  [ WS , "base" , WS , hex_number ] ,        (* address base for slave *)
                  [ WS , "size" , WS , hex_number ] ,        (* address range *)

@@ -703,6 +703,36 @@ def test_bus_in_soc_raises():
         parse_tapeout("tapeout 1\nsoc s\n\nbus apb_s protocol apb slave\n")
 
 
+def test_ieee_hyphenated_protocol_roundtrip():
+    """IP-XACT busType @name is an atom (AXI4-Lite), not a snake_case identifier.
+
+    Bare `AXI4-Lite` still parses (tokenizer runs until whitespace). Canonical emit quotes
+    it so the token is not an identifier-shaped accident.
+    """
+    from tof.models import BusDirection, BusInterface
+
+    snap = IpSnapshot(
+        name="axi_lite_slave",
+        bus_interfaces=[
+            BusInterface(name="s_axi", protocol="AXI4-Lite", direction=BusDirection.SLAVE, source=_prov()),
+        ],
+        ports=[
+            Port(name="s_axi_awvalid", direction=PortDirection.INPUT, bus="s_axi", role="AWVALID", source=_prov()),
+        ],
+    )
+    text = emit_ip(snap)
+    assert 'bus s_axi protocol "AXI4-Lite" slave' in text
+    doc = parse_tapeout(text)
+    assert doc.ip.bus_interfaces[0].protocol == "AXI4-Lite"
+    assert doc.ip.ports[0].role == "AWVALID"
+    assert emit_document(parse_tapeout(text)) == emit_document(doc)
+
+    bare = "tapeout 1\nip x\n\nbus s_axi protocol AXI4-Lite slave\nport s_axi_awvalid input bus s_axi role AWVALID\n"
+    parsed = parse_tapeout(bare)
+    assert parsed.ip.bus_interfaces[0].protocol == "AXI4-Lite"
+    assert 'protocol "AXI4-Lite"' in emit_ip(parsed.ip)
+
+
 # ---------------------------------------------------------------------------
 # Register array tests
 # ---------------------------------------------------------------------------

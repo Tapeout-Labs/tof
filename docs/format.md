@@ -73,7 +73,7 @@ Multiple `@` annotations may trail a finding statement.
 bus <name> protocol <protocol> <slave|master|system> [base <hex>] [size <hex>] [@ source]
 ```
 
-Declares a named bus interface. Protocol is a free-form identifier (`axi4_lite`, `apb`, `ahb`, etc).
+Declares a named bus interface. Protocol is an atom (`axi4_lite`, `apb`, `"AXI4-Lite"`), not a VLNV 4-tuple. Names that are not grammar identifiers (hyphens, dots) are quoted.
 Direction indicates the IP's role: `slave` (responds to requests), `master` (initiates requests),
 or `system` (clock/reset infrastructure). Base and size are the address window for slave interfaces.
 Ports belonging to this bus reference it via the `bus` attribute.
