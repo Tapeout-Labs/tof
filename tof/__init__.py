@@ -13,6 +13,7 @@ from tof.emitter import (
     emit_ip,
     emit_review,
     emit_soc,
+    emit_soc_integration_facts,
 )
 from tof.models import (
     TOF_EXTRACTOR,
@@ -126,6 +127,7 @@ __all__ = [
     "emit_ip",
     "emit_review",
     "emit_soc",
+    "emit_soc_integration_facts",
     "parse_file",
     "parse_tapeout",
 ]

@@ -541,7 +541,7 @@ def emit_finding(finding: Finding) -> str:
     return line
 
 
-def _emit_soc_integration_facts(soc: SocSnapshot) -> list[str]:
+def emit_soc_integration_facts(soc: SocSnapshot) -> list[str]:
     lines: list[str] = []
     for define in soc.firmware_defines:
         val_tok = _hex(define.value) if isinstance(define.value, int) else _quote_always(str(define.value))
@@ -568,7 +568,7 @@ def emit_review(
     base = emit_ip(candidate, top=top)
     sections: list[str] = []
     if soc is not None:
-        soc_lines = _emit_soc_integration_facts(soc)
+        soc_lines = emit_soc_integration_facts(soc)
         if soc_lines:
             sections.append("\n".join(soc_lines))
     if findings:
@@ -589,7 +589,7 @@ def emit_document(doc: TapeoutDocument) -> str:
 
     extra: list[str] = []
     if doc.subject_kind == "ip" and doc.soc is not None:
-        soc_lines = _emit_soc_integration_facts(doc.soc)
+        soc_lines = emit_soc_integration_facts(doc.soc)
         if soc_lines:
             extra.append("")
             extra.extend(soc_lines)
@@ -604,4 +604,12 @@ def emit_document(doc: TapeoutDocument) -> str:
     return base
 
 
-__all__ = ["emit_bind", "emit_document", "emit_finding", "emit_ip", "emit_review", "emit_soc"]
+__all__ = [
+    "emit_bind",
+    "emit_document",
+    "emit_finding",
+    "emit_ip",
+    "emit_review",
+    "emit_soc",
+    "emit_soc_integration_facts",
+]
