@@ -6,7 +6,7 @@ All models are self-contained — no external dependencies beyond pydantic.
 import hashlib
 from enum import Enum
 
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 # ---------------------------------------------------------------------------
 # Provenance
@@ -95,6 +95,35 @@ class NodeKind(str, Enum):
     WRAPPER = "wrapper"
     VPLAN = "vplan"
     SIGNAL = "signal"
+    BUS = "bus"
+    PROTOCOL = "protocol"
+    MODE = "mode"
+    FILESET = "fileset"
+    BLOCK = "block"
+    FILE = "file"
+
+
+class EnumUsage(str, Enum):
+    """Which access direction an enumeration value applies to."""
+
+    READ = "read"
+    WRITE = "write"
+    READ_WRITE = "read_write"
+
+
+class SignalPresence(str, Enum):
+    REQUIRED = "required"
+    OPTIONAL = "optional"
+
+
+class TimingEdge(str, Enum):
+    RISE = "rise"
+    FALL = "fall"
+
+
+class TimingKind(str, Enum):
+    MIN = "min"
+    MAX = "max"
 
 
 # ---------------------------------------------------------------------------
@@ -112,6 +141,7 @@ class Port(BaseModel):
     interface_type: str | None = None
     modport: str | None = None
     bus: str | None = None
+    role: str | None = None
     source: Provenance
 
     def __hash__(self) -> int:
@@ -129,6 +159,7 @@ class Enumeration(BaseModel):
     name: str
     value: int
     description: str | None = None
+    usage: EnumUsage | None = None
     source: Provenance | None = None
 
 
@@ -142,6 +173,8 @@ class Field(BaseModel):
     hw_access: AccessType = AccessType.NA
     reset: int | None = None
     enumerations: list[Enumeration] = []
+    alias_of: str | None = None
+    broadcast_to: str | None = None
     source: Provenance
 
     @property
@@ -302,6 +335,113 @@ class BusInterface(BaseModel):
     source: Provenance
 
 
+class Protocol(BaseModel):
+    """A named bus protocol whose signals may be listed separately."""
+
+    name: str
+    source: Provenance
+
+
+class ProtocolSignalOn(BaseModel):
+    """Direction of a protocol signal for one bus role (master/slave/system)."""
+
+    bus_direction: BusDirection
+    direction: PortDirection
+
+
+class ProtocolSignal(BaseModel):
+    """A logical protocol signal and its per-role direction/presence."""
+
+    name: str
+    protocol: str
+    on: list[ProtocolSignalOn] = []
+    width: int | None = None
+    presence: SignalPresence | None = None
+    source: Provenance
+
+
+class RegisterBlock(BaseModel):
+    """A named address window. Nesting is a dotted name, not XML."""
+
+    name: str
+    base: int | None = None
+    size: int | None = None
+    width: int | None = None
+    region: str | None = None
+    source: Provenance
+
+
+class FileSet(BaseModel):
+    """A named group of source files for one view (rtl, synthesis, dv)."""
+
+    name: str
+    view: str | None = None
+    language: str | None = None
+    source: Provenance
+
+
+class FileRef(BaseModel):
+    """A file belonging to a fileset."""
+
+    path: str
+    fileset: str
+    source: Provenance
+
+
+class ClockDomain(BaseModel):
+    """Signals that share a clock. The name is the clock."""
+
+    name: str
+    signals: list[str]
+    module: str | None = None
+    source: Provenance
+
+
+class PortTiming(BaseModel):
+    """Port delay as a percent of the named clock's cycle (0-100). Not SDC."""
+
+    port: str
+    clock: str
+    delay: int
+    edge: TimingEdge | None = None
+    kind: TimingKind | None = None
+    source: Provenance
+
+    @field_validator("delay")
+    @classmethod
+    def delay_is_percent_of_cycle(cls, value: int) -> int:
+        if not 0 <= value <= 100:
+            raise ValueError("timing delay must be 0-100 percent of clock cycle")
+        return value
+
+
+class Mode(BaseModel):
+    """A named operating mode. Optional when is a resolved field equality, not XPath."""
+
+    name: str
+    when_field: str | None = None
+    when_value: int | None = None
+    source: Provenance
+
+
+class FieldAccess(BaseModel):
+    """Software access for a field, optionally under a named mode."""
+
+    field: str
+    sw: AccessType
+    mode: str | None = None
+    source: Provenance
+
+
+class TypedExtension(BaseModel):
+    """A typed vendor key/value. Never nested XML."""
+
+    vendor: str
+    key: str
+    value: str | int | float
+    source: Provenance
+
+
 # ---------------------------------------------------------------------------
 # SoC integration models
 # ---------------------------------------------------------------------------
@@ -360,6 +500,16 @@ class IpSnapshot(BaseModel):
     parameters: list[Parameter] = []
     instances: list[IpInstance] = []
     bus_interfaces: list[BusInterface] = []
+    protocols: list[Protocol] = []
+    protocol_signals: list[ProtocolSignal] = []
+    blocks: list[RegisterBlock] = []
+    filesets: list[FileSet] = []
+    files: list[FileRef] = []
+    clock_domains: list[ClockDomain] = []
+    timings: list[PortTiming] = []
+    modes: list[Mode] = []
+    field_accesses: list[FieldAccess] = []
+    extensions: list[TypedExtension] = []
     sources: list[str] = []
 
     def get_register(self, name: str) -> Register | None:
@@ -387,6 +537,16 @@ class SocSnapshot(BaseModel):
     verification_plan_items: list[VerificationPlanItem] = []
     address_regions: list[AddressRegion] = []
     registers: list[Register] = []
+    protocols: list[Protocol] = []
+    protocol_signals: list[ProtocolSignal] = []
+    blocks: list[RegisterBlock] = []
+    filesets: list[FileSet] = []
+    files: list[FileRef] = []
+    clock_domains: list[ClockDomain] = []
+    timings: list[PortTiming] = []
+    modes: list[Mode] = []
+    field_accesses: list[FieldAccess] = []
+    extensions: list[TypedExtension] = []
     sources: list[str] = []
 
 
