@@ -1,24 +1,28 @@
 from __future__ import annotations
 
 from tof.models import (
+    MAPPING_RELATIONS,
     TOF_EXTRACTOR,
     TOF_VERSION,
-    ClaimFact,
-    EvidenceFact,
     AccessType,
     AddressRegion,
+    ArtifactDigest,
     AssertionRef,
     Bind,
     BindTrust,
     BusDirection,
     BusInterface,
+    ClaimFact,
     Clock,
     ClockDomain,
     Cluster,
     ConnectionStyle,
+    CoverageFact,
+    CoverageMetric,
     Enumeration,
     EnumUsage,
     Event,
+    EvidenceFact,
     FailSnapshot,
     Field,
     FieldAccess,
@@ -35,6 +39,7 @@ from tof.models import (
     ModuleInstantiation,
     NodeKind,
     NodeRef,
+    OmittedFact,
     Parameter,
     Port,
     PortConnection,
@@ -45,7 +50,9 @@ from tof.models import (
     ProtocolSignalOn,
     Provenance,
     Register,
+    RegisterAccess,
     RegisterBlock,
+    RegisterViewFact,
     Reset,
     ResetPolarity,
     SignalPresence,
@@ -57,6 +64,7 @@ from tof.models import (
     TypedExtension,
     VerificationPlanItem,
     WaveSample,
+    require_identifier,
 )
 
 _EVENT_SEVERITY = frozenset({"error", "fatal", "warning"})
@@ -64,8 +72,12 @@ _FAIL_STAGE = frozenset({"compile", "elab", "sim"})
 _BLAME_KIND = frozenset({"rtl", "tb", "env", "insufficient_evidence"})
 _TICKET_OWNER = frozenset({"design", "dv", "infra"})
 _FAIL_STATEMENTS = frozenset({
-    "event", "wave", "ticket", "cluster", "file", "fileset", "finding", "bind", "claim", "evidence",
+    "event", "wave", "ticket", "cluster", "file", "fileset", "ext", "finding", "bind",
+    "claim", "evidence", "coverage", "regview", "omitted",
 })
+_TRUST_TIERS = frozenset(t.value for t in BindTrust)
+# Node kinds whose ids are evidence: a claim/bind/parent reference must resolve to one of these or to `omitted`.
+_EVIDENCE_KINDS = frozenset({"evidence", "coverage", "regview"})
 _VALIDITY = frozenset({
     "supported", "refuted", "inconclusive", "stale", "conflicted",
     "unresolved", "insufficient_evidence", "blocked_by_policy", "unavailable_capability",
@@ -187,6 +199,32 @@ def _parse_int(line_no: int, token: str) -> int:
         raise TofParseError(line_no, f"invalid integer '{t}'") from exc
 
 
+def _parse_time_span(line_no: int, token: str) -> tuple[int, int | None]:
+    """`<t>` or `<lo>-<hi>` on the run's decimal time base. hi < lo is malformed, not a reversed window."""
+    t = _unquote(token)
+    if "-" not in t:
+        return _parse_int(line_no, t), None
+    lo_s, _, hi_s = t.partition("-")
+    if not (lo_s.isdigit() and hi_s.isdigit()):
+        raise TofParseError(line_no, f"wave window must be <lo>-<hi> decimal integers, got '{t}'")
+    lo, hi = int(lo_s), int(hi_s)
+    if hi < lo:
+        raise TofParseError(line_no, f"wave window hi < lo in '{t}'")
+    return lo, hi
+
+
+def _parse_metric(line_no: int, token: str) -> tuple[int, int]:
+    """`<hit>/<total>` decimal; 0 <= hit <= total."""
+    t = _unquote(token)
+    hit_s, sep, total_s = t.partition("/")
+    if not sep or not hit_s.isdigit() or not total_s.isdigit():
+        raise TofParseError(line_no, f"coverage metric must be <hit>/<total>, got '{t}'")
+    hit, total = int(hit_s), int(total_s)
+    if hit > total:
+        raise TofParseError(line_no, f"coverage metric hit > total in '{t}'")
+    return hit, total
+
+
 def _parse_bitrange(line_no: int, token: str) -> tuple[int, int]:
     """Parse '[msb:lsb]' -> (lsb, width)."""
     t = _unquote(token)
@@ -237,13 +275,21 @@ class TofParser:
         findings: list[Finding] = []
         self._claims: list[ClaimFact] = []
         self._evidence: list[EvidenceFact] = []
+        self._coverage: list[CoverageFact] = []
+        self._regviews: list[RegisterViewFact] = []
+        self._omitted: list[OmittedFact] = []
+        # id -> declaring line, for duplicate detection; (line, who, id) references resolved after the body.
+        self._declared_ids: dict[str, int] = {}
+        self._claim_ids: dict[str, int] = {}
+        self._omitted_ids: set[str] = set()
+        self._id_refs: list[tuple[int, str, str]] = []
         if subject_kind == "ip":
             ip = IpSnapshot(name=subject_name or "", version=revision)
             soc = SocSnapshot()
         elif subject_kind == "soc":
             soc = SocSnapshot()
         else:
-            fail = FailSnapshot(test=subject_name or "", seed=seed, stage=stage, tool=tool)
+            fail = FailSnapshot(test=subject_name or "", revision=revision, seed=seed, stage=stage, tool=tool)
         self._fail = fail
 
         last_register: Register | None = None
@@ -294,6 +340,7 @@ class TofParser:
 
         self._apply_pending_aliases(ip, soc)
         binds[:] = _dedupe_binds(binds)
+        self._resolve_ids()
 
         if subject_kind == "ip" and soc is not None and _soc_is_empty(soc):
             soc = None
@@ -311,8 +358,33 @@ class TofParser:
             findings=findings,
             claims=self._claims,
             evidence=self._evidence,
+            coverage=self._coverage,
+            regviews=self._regviews,
+            omitted=self._omitted,
         )
         return self._doc
+
+    def _declare_id(self, line_no: int, kind: str, ident: str) -> None:
+        prior = self._declared_ids.get(ident)
+        if prior is not None:
+            raise TofParseError(line_no, f"duplicate {kind} id '{ident}' (first declared on line {prior})")
+        self._declared_ids[ident] = line_no
+
+    def _refer(self, line_no: int, who: str, ident: str) -> None:
+        self._id_refs.append((line_no, who, ident))
+
+    def _resolve_ids(self) -> None:
+        """Every evidence reference must land on a declared evidence/coverage/regview id or an omitted row.
+
+        Not retrieved must never look like does-not-exist: a filtered export lists `omitted evidence:<id>`.
+        """
+        for line_no, who, ident in self._id_refs:
+            if ident in self._declared_ids or ident in self._omitted_ids:
+                continue
+            raise TofParseError(
+                line_no,
+                f"{who} references evidence id '{ident}' that is neither declared nor listed as omitted",
+            )
 
     def _parse_header(self) -> tuple[
         int, str, str | None, str | None, str | None, str | None, str | None, str | None, int
@@ -366,7 +438,9 @@ class TofParser:
             subject_name = _unquote(subj.next())
             while subj.peek() is not None:
                 attr = subj.next()
-                if attr == "seed":
+                if attr == "revision":
+                    revision = _unquote(subj.next())
+                elif attr == "seed":
                     seed = _unquote(subj.next())
                 elif attr == "stage":
                     stage = _unquote(subj.next())
@@ -417,6 +491,9 @@ class TofParser:
             "finding": self._parse_finding,
             "claim": self._parse_claim,
             "evidence": self._parse_evidence,
+            "coverage": self._parse_coverage,
+            "regview": self._parse_regview,
+            "omitted": self._parse_omitted,
         }.get(keyword)
 
     def _prov(self, sources: list[Provenance]) -> Provenance:
@@ -1036,7 +1113,7 @@ class TofParser:
         value = _scalar_from_token(t.next())
         if t.peek() is not None:
             raise TofParseError(line_no, f"unexpected ext attribute '{t.peek()}'")
-        _host(ip, soc).extensions.append(
+        _host(ip, soc, self._fail).extensions.append(
             TypedExtension(vendor=vendor, key=key, value=value, source=self._prov(sources))
         )
 
@@ -1174,41 +1251,63 @@ class TofParser:
             raise TofParseError(line_no, "bind requires '<src> -> <target>'")
         source_ref = self._node_ref(line_no, tokens[1])
         target_ref = self._node_ref(line_no, tokens[arrow + 1])
-        value = None
-        confidence = None
+        relation = value = confidence = producer = valid_from = valid_until = None
         trust = BindTrust.CONFIRMED
-        rest = tokens[arrow + 2:]
-        i = 0
-        while i < len(rest):
-            attr = rest[i]
-            if attr == "value":
-                value = _parse_hex(line_no, rest[i + 1])
-                i += 2
+        evidence_ids: list[str] = []
+        t = _Tokens(line_no, tokens=tokens[arrow + 2:])
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "relation":
+                relation = _unquote(t.next())
+                if relation not in MAPPING_RELATIONS:
+                    raise TofParseError(line_no, f"unknown relation '{relation}'")
+            elif attr == "value":
+                value = _parse_hex(line_no, t.next())
             elif attr == "confidence":
-                confidence = float(_unquote(rest[i + 1]))
-                i += 2
-            elif attr in ("confirmed", "proposed"):
+                confidence = float(_unquote(t.next()))
+            elif attr in _TRUST_TIERS:
                 trust = BindTrust(attr)
-                i += 1
+            elif attr == "producer":
+                producer = _unquote(t.next())
+            elif attr == "valid_from":
+                valid_from = _unquote(t.next())
+            elif attr == "valid_until":
+                valid_until = _unquote(t.next())
+            elif attr == "evidence":
+                eid = _ref_id(line_no, t.next(), "evidence")
+                evidence_ids.append(eid)
+                self._refer(line_no, f"bind {source_ref} -> {target_ref}", eid)
             else:
                 raise TofParseError(line_no, f"unexpected bind attribute '{attr}'")
         binds.append(
             Bind(
                 source=source_ref,
                 target=target_ref,
+                relation=relation,
                 value=value,
                 confidence=confidence,
                 trust=trust,
+                producer=producer,
+                valid_from=valid_from,
+                valid_until=valid_until,
+                evidence_ids=evidence_ids,
                 provenance=sources[0] if sources else None,
             )
         )
 
     def _node_ref(self, line_no: int, token: str) -> NodeRef:
-        t = _unquote(token)
-        if ":" not in t:
-            raise TofParseError(line_no, f"node ref requires kind:name, got '{t}'")
-        kind_s, name = t.split(":", 1)
-        return NodeRef(kind=_enum(line_no, kind_s, NodeKind, "node kind"), name=name)
+        if _is_quoted(token):
+            raise TofParseError(line_no, f"node ref must be a bareword kind:name, got quoted {_unquote(token)!r}")
+        if ":" not in token:
+            raise TofParseError(line_no, f"node ref requires kind:name, got '{token}'")
+        kind_s, name = token.split(":", 1)
+        try:
+            kind = require_identifier(kind_s)
+        except ValueError as exc:
+            raise TofParseError(line_no, f"node kind must be an identifier, got '{kind_s}'") from exc
+        if not name:
+            raise TofParseError(line_no, f"node ref '{token}' is missing a name after ':'")
+        return NodeRef(kind=kind, name=name)
 
     def _parse_claim(self, line_no, tokens, sources, ip, soc, binds, findings):
         del ip, soc, binds, findings
@@ -1225,18 +1324,30 @@ class TofParser:
         validity = _unquote(t.next())
         if validity not in _VALIDITY:
             raise TofParseError(line_no, f"unknown validity '{validity}'")
-        ownership = None
+        ownership = scope = revision = producer = None
         evidence_ids: list[str] = []
         while t.peek() is not None:
             attr = t.next()
             if attr == "ownership":
                 ownership = _unquote(t.next())
+            elif attr == "scope":
+                scope = _unquote(t.next())
+            elif attr == "revision":
+                revision = _unquote(t.next())
+            elif attr == "producer":
+                producer = _unquote(t.next())
             elif attr == "evidence":
-                evidence_ids.append(_ref_id(line_no, t.next(), "evidence"))
+                eid = _ref_id(line_no, t.next(), "evidence")
+                evidence_ids.append(eid)
+                self._refer(line_no, f"claim {claim_id}", eid)
             else:
                 raise TofParseError(line_no, f"unexpected claim attribute '{attr}'")
         if validity in {"supported", "refuted"} and not evidence_ids:
             raise TofParseError(line_no, "validity supported/refuted requires evidence")
+        prior = self._claim_ids.get(claim_id)
+        if prior is not None:
+            raise TofParseError(line_no, f"duplicate claim id '{claim_id}' (first declared on line {prior})")
+        self._claim_ids[claim_id] = line_no
         self._claims.append(
             ClaimFact(
                 claim_id=claim_id,
@@ -1246,6 +1357,9 @@ class TofParser:
                 validity=validity,
                 evidence_ids=evidence_ids,
                 ownership=ownership,
+                scope=scope,
+                revision=revision,
+                producer=producer,
                 source=sources[0] if sources else None,
             )
         )
@@ -1260,14 +1374,14 @@ class TofParser:
         if provenance not in _PROVENANCE:
             raise TofParseError(line_no, f"unknown provenance '{provenance}'")
         t.expect("cite")
-        wave_signal = None
-        wave_time = None
+        wave_signal = wave_time = wave_time_hi = None
         if t.peek() == "wave":
             t.next()
             wave_signal = _unquote(t.next())
             t.expect("time")
-            wave_time = _parse_int(line_no, t.next())
-            cite = f"wave {wave_signal} time {wave_time}"
+            wave_time, wave_time_hi = _parse_time_span(line_no, t.next())
+            span = str(wave_time) if wave_time_hi is None else f"{wave_time}-{wave_time_hi}"
+            cite = f"wave {wave_signal} time {span}"
         else:
             cite = _unquote(t.next())
             if ":" not in cite:
@@ -1275,12 +1389,22 @@ class TofParser:
             _, _, tail = cite.rpartition(":")
             if not tail.isdigit() or int(tail) < 1:
                 raise TofParseError(line_no, "evidence cite line must be >= 1")
+        parent = None
         note = ""
-        if t.peek() == "note":
-            t.next()
-            note = _unquote(t.next())
-        if t.peek() is not None:
-            raise TofParseError(line_no, f"unexpected evidence attribute '{t.peek()}'")
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "parent":
+                if parent is not None:
+                    raise TofParseError(line_no, "evidence may name only one parent")
+                parent = _ref_id(line_no, t.next(), "parent")
+                if parent == evidence_id:
+                    raise TofParseError(line_no, f"evidence '{evidence_id}' cannot be its own parent")
+                self._refer(line_no, f"evidence {evidence_id} parent", parent)
+            elif attr == "note":
+                note = _unquote(t.next())
+            else:
+                raise TofParseError(line_no, f"unexpected evidence attribute '{attr}'")
+        self._declare_id(line_no, "evidence", evidence_id)
         self._evidence.append(
             EvidenceFact(
                 evidence_id=evidence_id,
@@ -1289,8 +1413,139 @@ class TofParser:
                 note=note,
                 wave_signal=wave_signal,
                 wave_time=wave_time,
+                wave_time_hi=wave_time_hi,
+                parent=parent,
             )
         )
+
+    def _parse_coverage(self, line_no, tokens, sources, ip, soc, binds, findings):
+        del ip, soc, binds, findings
+        t = _Tokens(line_no, tokens=tokens)
+        t.expect("coverage")
+        coverage_id = _ref_id(line_no, t.next(), "coverage")
+        t.expect("tool")
+        tool = _unquote(t.next())
+        version = testbench = seed = revision = None
+        while t.peek() in {"version", "testbench", "seed", "revision"}:
+            attr = t.next()
+            if attr == "version":
+                version = _unquote(t.next())
+            elif attr == "testbench":
+                testbench = _unquote(t.next())
+            elif attr == "seed":
+                seed = _unquote(t.next())
+            else:
+                revision = _unquote(t.next())
+        t.expect("file")
+        file = _unquote(t.next())
+        metrics: list[CoverageMetric] = []
+        artifacts: list[ArtifactDigest] = []
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "artifact":
+                path = _unquote(t.next())
+                t.expect("sha256")
+                digest = _unquote(t.next())
+                try:
+                    artifacts.append(ArtifactDigest(path=path, sha256=digest))
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"artifact sha256 must be 64 hex digits, got '{digest}'") from exc
+            else:
+                try:
+                    kind = require_identifier(_unquote(attr))
+                except ValueError as exc:
+                    raise TofParseError(line_no, f"unexpected coverage attribute '{_unquote(attr)}'") from exc
+                if any(m.kind == kind for m in metrics):
+                    raise TofParseError(line_no, f"duplicate coverage metric '{kind}'")
+                hit, total = _parse_metric(line_no, t.next())
+                metrics.append(CoverageMetric(kind=kind, hit=hit, total=total))
+        if not sources or sources[0].line is None:
+            raise TofParseError(line_no, "coverage cite requires path:line")
+        self._declare_id(line_no, "coverage", coverage_id)
+        self._coverage.append(
+            CoverageFact(
+                coverage_id=coverage_id,
+                tool=tool,
+                version=version,
+                testbench=testbench,
+                seed=seed,
+                revision=revision,
+                file=file,
+                metrics=metrics,
+                artifacts=artifacts,
+                source=self._prov(sources),
+            )
+        )
+
+    def _parse_regview(self, line_no, tokens, sources, ip, soc, binds, findings):
+        del ip, soc, binds, findings
+        t = _Tokens(line_no, tokens=tokens)
+        t.expect("regview")
+        regview_id = _ref_id(line_no, t.next(), "regview")
+        t.expect("view")
+        view_s = _unquote(t.next())
+        try:
+            view = require_identifier(view_s)
+        except ValueError as exc:
+            raise TofParseError(line_no, f"regview view must be an identifier, got '{view_s}'") from exc
+        golden = False
+        if t.peek() == "golden":
+            t.next()
+            golden = True
+        t.expect("register")
+        register = _unquote(t.next())
+        field = None
+        if t.peek() == "field":
+            t.next()
+            field = _unquote(t.next())
+        t.expect("offset")
+        offset = _parse_hex(line_no, t.next())
+        bit = None
+        access = None
+        while t.peek() is not None:
+            attr = t.next()
+            if attr == "bit":
+                bit = _parse_int(line_no, t.next())
+            elif attr == "access":
+                access = _enum(line_no, t.next(), RegisterAccess, "register access")
+            else:
+                raise TofParseError(line_no, f"unexpected regview attribute '{attr}'")
+        if not sources:
+            raise TofParseError(line_no, "regview requires at least one @ path:line cite")
+        for src in sources:
+            if src.line is None:
+                raise TofParseError(line_no, "regview cite requires path:line")
+        self._declare_id(line_no, "regview", regview_id)
+        self._regviews.append(
+            RegisterViewFact(
+                regview_id=regview_id,
+                view=view,
+                golden=golden,
+                register_ref=register,
+                field_ref=field,
+                offset=offset,
+                bit=bit,
+                access=access,
+                sources=sources,
+            )
+        )
+
+    def _parse_omitted(self, line_no, tokens, sources, ip, soc, binds, findings):
+        del sources, ip, soc, binds, findings
+        t = _Tokens(line_no, tokens=tokens)
+        t.expect("omitted")
+        ref = self._node_ref(line_no, t.next())
+        t.expect("reason")
+        reason = _unquote(t.next())
+        classification = None
+        if t.peek() == "classification":
+            t.next()
+            classification = _unquote(t.next())
+        if t.peek() is not None:
+            raise TofParseError(line_no, f"unexpected omitted attribute '{t.peek()}'")
+        if ref.kind in _EVIDENCE_KINDS:
+            self._omitted_ids.add(ref.name)
+        self._omitted.append(OmittedFact(ref=ref, reason=reason, classification=classification))
 
     def _parse_finding(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, tokens=tokens)
@@ -1424,6 +1679,7 @@ def _dedupe_binds(binds: list[Bind]) -> list[Bind]:
             bind.source.name,
             bind.target.kind,
             bind.target.name,
+            bind.relation,
             bind.value,
             bind.trust,
         )

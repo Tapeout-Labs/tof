@@ -455,9 +455,19 @@ def test_unknown_access_raises():
         parse_tapeout("tapeout 1\nip dma\n\nregister R offset 0x0\n  field F [0:0] sw bogus\n")
 
 
-def test_unknown_node_kind_raises():
-    with pytest.raises(TofParseError):
-        parse_tapeout("tapeout 1\nsoc s\n\nbind bogus:x -> register:y\n")
+def test_node_kind_is_open_but_must_be_an_identifier():
+    """Kinds are view/stage namespaces (`rdl`, `synth`, `sta`); a new tool view must not need a grammar change."""
+    doc = parse_tapeout("tapeout 1\nsoc s\n\nbind rdl:SHA256_CTRL -> firmware:SHA256_CTRL\n")
+    assert doc.binds[0].source.kind == "rdl"
+    assert doc.binds[0].target.kind == "firmware"
+    with pytest.raises(TofParseError, match="identifier"):
+        parse_tapeout("tapeout 1\nsoc s\n\nbind bo-gus:x -> register:y\n")
+    with pytest.raises(TofParseError, match="identifier"):
+        parse_tapeout("tapeout 1\nsoc s\n\nbind 9lives:x -> register:y\n")
+    with pytest.raises(TofParseError, match="missing a name"):
+        parse_tapeout("tapeout 1\nsoc s\n\nbind register: -> register:y\n")
+    with pytest.raises(TofParseError, match="kind:name"):
+        parse_tapeout("tapeout 1\nsoc s\n\nbind register -> register:y\n")
 
 
 def test_finding_title_not_quoted_raises():
@@ -1056,8 +1066,9 @@ def test_bind_new_node_kinds_parse():
     )
     for kind in kinds:
         doc = parse_tapeout(f"tapeout 1\nip dma\n\nbind {kind}:a -> {kind}:b\n")
-        assert doc.binds[0].source.kind.value == kind
-        assert doc.binds[0].target.kind.value == kind
+        assert doc.binds[0].source.kind == kind
+        assert doc.binds[0].target.kind == kind
+        assert doc.binds[0].source.kind == NodeKind(kind)
 
 
 def test_connect_and_map_keywords_fail():
@@ -1176,9 +1187,9 @@ def test_fail_bind_roundtrips():
     text = "tapeout 1\nfail t.a\n\nbind claim:c1 -> evidence:e-wave\nevent error time 1 @ tb.sv:1\n"
     doc = parse_tapeout(text)
     assert len(doc.binds) == 1
-    assert doc.binds[0].source.kind.value == "claim"
+    assert doc.binds[0].source.kind == "claim"
     assert doc.binds[0].source.name == "c1"
-    assert doc.binds[0].target.kind.value == "evidence"
+    assert doc.binds[0].target.kind == "evidence"
     emitted = emit_document(doc)
     assert "bind claim:c1 -> evidence:e-wave" in emitted
     again = parse_tapeout(emitted)
@@ -1362,7 +1373,7 @@ def test_claim_and_evidence_parse():
     assert doc.claims[0].claim_id == "c1"
     assert doc.claims[0].validity == "supported"
     assert doc.claims[0].evidence_ids == ["e-wave"]
-    assert doc.binds[0].source.kind is NodeKind.CLAIM
+    assert doc.binds[0].source.kind == NodeKind.CLAIM
     again = parse_tapeout(emit_document(doc))
     assert again.claims[0].claim_id == "c1"
     assert again.evidence[0].cite == "stall_inject.sv:40"

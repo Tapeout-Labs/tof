@@ -41,9 +41,12 @@ tapeout <version>
 Where `<version>` is currently `1` and `<subject>` is one of:
 - `ip <name> [revision <rev>] [top <module>]`
 - `soc [<name>]`
-- `fail <test.name> [seed <atom>] [stage compile|elab|sim] [tool <atom>]`
+- `fail <test.name> [revision <atom>] [seed <atom>] [stage compile|elab|sim] [tool <atom>]`
 
-After the header, an `ip` or `soc` body is any number of statements, blank lines, or comments. A `fail` body is only `event`, `wave`, `ticket`, `cluster`, `file`, `fileset`, `finding`, `bind`, `claim`, `evidence`, comments, or blanks — not `register` or other IP/SoC facts.
+`revision` is the engineering revision every fact in the document is scoped to. A measurement
+without a revision is not a valid claim about a design.
+
+After the header, an `ip` or `soc` body is any number of statements, blank lines, or comments. A `fail` body is only `event`, `wave`, `ticket`, `cluster`, `file`, `fileset`, `ext`, `finding`, `bind`, `claim`, `evidence`, `coverage`, `regview`, `omitted`, comments, or blanks — not `register` or other IP/SoC facts.
 
 ## Comments and Blank Lines
 
@@ -62,6 +65,9 @@ Blank lines are ignored. Both may appear anywhere in the body.
 | Atom | Bareword (no whitespace, no `"`) or quoted string | `axi4_lite`, `"AXI4-Lite"` |
 | Id (`ref_id`) | Bareword; opaque object id, never quoted | `c1`, `e-wave`, `_87_` |
 | Bitrange | `[msb:lsb]` | `[31:0]`, `[7:4]` |
+| Time span | `<t>` or `<lo>-<hi>` decimal, `lo <= hi` | `75000`, `25-35` |
+| Metric | `<hit>/<total>` decimal, `hit <= total` | `167/180` |
+| Digest | `sha256` followed by 64 hex digits | `sha256 0836…0622` |
 
 ### Escape Sequences (in quoted strings)
 
@@ -310,7 +316,9 @@ a `confirmed` `bind field:A -> field:B` so the graph has one relationship type, 
 ext vendor <name> key <dotted.name> value <atom> [@ source]
 ```
 
-A typed vendor key/value. Unknown vendors and keys parse and emit unchanged.
+A typed vendor key/value — the namespaced facet. Unknown vendors and keys parse and emit
+unchanged, on `ip`, `soc`, and `fail` documents alike. A facet namespace `vendor.key` with a
+payload `{k: v}` is one `ext` per payload entry: `ext vendor verilator key coverage.testbench value upstream`.
 
 ### SoC Integration Facts
 
@@ -365,11 +373,12 @@ A verification plan item.
 ### Fail / Sim Ticket Facts
 
 A `fail` subject is a sim (or compile/elab) ticket. Its body is `event`, `wave`,
-`ticket`, `cluster`, `file`, `fileset`, `finding`, `bind`, `claim`, and `evidence`
-only (plus comments and blanks). It reuses `file` and `finding`.
+`ticket`, `cluster`, `file`, `fileset`, `ext`, `finding`, `bind`, `claim`, `evidence`,
+`coverage`, `regview`, and `omitted` only (plus comments and blanks). It reuses `file`,
+`ext`, and `finding`.
 `emit_fail(snapshot)` renders the fail snapshot alone (header, `event`, `wave`, `fileset`,
-`file`, `ticket`, `cluster`). `emit_document(doc)` is the canonical form and appends
-`bind`, `claim`, `evidence`, and `finding` after it.
+`file`, `ext`, `ticket`, `cluster`). `emit_document(doc)` is the canonical form and appends
+`bind`, `claim`, `evidence`, `coverage`, `regview`, `omitted`, and `finding` after it.
 
 #### event
 
@@ -408,21 +417,43 @@ cluster <id> [count <int>] [signature <quoted-or-atom>] [@ source]
 #### bind
 
 ```
-bind <node_ref> -> <node_ref> [value <hex>] [confidence <float>] [confirmed|proposed] [@ source]
+bind <node_ref> -> <node_ref> [relation <relation>] [value <hex>] [confidence <float>] [exact|confirmed|proposed] [producer <atom>] [valid_from <atom>] [valid_until <atom>] [evidence <id>]... [@ source]
 ```
 
-A `node_ref` has the form `<kind>:<id>`. The id is everything after the first `:` (a bareword such as `dma_regs.CONTROL.EN`, `e-wave`, or `_87_`). Kind is one of:
+A `node_ref` has the form `<kind>:<id>`. The id is everything after the first `:` (a bareword such as `dma_regs.CONTROL.EN`, `e-wave`, `_87_`, or a Yosys name like `$auto$ff.cc:337:slice$120`).
+The kind is any identifier: it names the view or stage the object lives in, and a new tool view
+must not need a grammar change. Well-known kinds (`NodeKind` in `tof/models.py`):
 `register`, `field`, `port`, `interrupt`, `reset`, `clock`, `param`, `define`,
 `assertion`, `region`, `wrapper`, `vplan`, `signal`, `bus`, `protocol`, `mode`,
 `fileset`, `block`, `file`, `claim`, `evidence`, `attempt`, `event`, `wave`,
-`ticket`, `cluster`, `focus`, `object`.
+`ticket`, `cluster`, `focus`, `object`, `rtl`, `source`, `synth`, `sta`, `opendb`,
+`rdl`, `header`, `ipxact`, `firmware`, `coverage`, `regview`, `log`, `report`, `testbench`.
 
 Bind is the only relationship verb. Bus-to-bus links are `bind bus:a -> bus:b`.
-There is no `connect` statement.
+There is no `connect` statement and no separate `mapping` statement.
 
-Trust tiers:
-- `confirmed` — deterministic structural evidence (default)
-- `proposed` — AI output, requires human review
+`relation` types the edge. The vocabulary is closed (`exact`, `derived_from`, `lowered_to`,
+`split_into`, `merged_from`, `replicated_as`, `optimized_into`, `aliases`,
+`heuristically_matches`, `member_of`); an unknown relation fails the parse. A bind without
+`relation` is an untyped association from the IP-review era (field ↔ firmware define).
+One-to-many and many-to-one transformations are many binds, one per pair:
+
+```
+bind rtl:counter_q -> synth:$auto$ff.cc:337:slice$120 relation split_into producer yosys valid_from 8b8ee086aef7 evidence e-yosys-src
+bind synth:$auto$ff.cc:337:slice$120 -> synth:_87_ relation aliases producer identity_sta valid_from 8b8ee086aef7 evidence e-netlist-87
+bind synth:_94_ -> sta:_94_ relation lowered_to producer opensta valid_from 8b8ee086aef7 evidence e-sta
+bind evidence:e-wave -> evidence:e-div relation derived_from exact producer investigate valid_from b16f2be75d2f evidence e-wave
+```
+
+`producer` is the tool or workflow that asserted the edge. `valid_from` / `valid_until` are
+revision identities that bound when the edge held; a reader that knows the current revision
+can answer supported / stale / unknown from them. `evidence` ids point at the observation
+the edge rests on and must resolve (see *Id resolution*).
+
+Trust tiers (epistemic status):
+- `exact` — the same object by construction (deterministic identity)
+- `confirmed` — deterministic structural evidence, non-identity (default; not emitted)
+- `proposed` — AI or heuristic output, requires human review
 
 ### Review Results
 
@@ -439,12 +470,97 @@ Multiple source annotations are permitted. Every `@` on a finding must include a
 #### claim / evidence
 
 ```
-claim <id> subject <atom> predicate <atom> value <atom> validity <token> [ownership <atom>] [evidence <id>]... [@ source]
-evidence <id> provenance <token> cite <path:line|wave <sig> time <n>> [note <"text">]
+claim <id> subject <atom> predicate <atom> value <atom> validity <token> [ownership <atom>] [scope <atom>] [revision <atom>] [producer <atom>] [evidence <id>]... [@ source]
+evidence <id> provenance <token> cite <path:line | wave <signal> time <t> | wave <signal> time <lo>-<hi>> [parent <id>] [note <"text">]
 ```
 
 `validity` and `provenance` tokens are closed sets (see `tof/grammar.ebnf`). `validity supported` and `refuted` require at least one `evidence` id. A ticket is not evidence. A wave cite is never `artifact=signal, line=time`.
 Claim and evidence ids are barewords (`c1`, `e-wave`); they are never quoted.
+
+`scope` is the domain scope needed to read the value (corner, testbench, mode, hop role).
+`revision` is the engineering revision the claim is about. `producer` is the tool, workflow,
+or human that asserted it. The claim's `evidence` list is its derivation: the claim is
+derived from those observations.
+
+A wave cite names a signal at one time (`time 75000`) or over a closed window on the run's
+time base (`time 25-35`, `lo <= hi`). `35-25` is malformed, not a reversed window. The window
+form exists so a first-divergence interval round-trips without collapsing to its start time.
+
+`parent` links a hop to the evidence it was reached from. The first divergence has no parent;
+the source site names the divergence; the detection site names the source:
+
+```
+evidence e-div provenance deterministic_observation cite wave stall_tb.u_dut.rdata_o time 25-35 note "rdata_o 0xa5 -> 0x5a while rvalid && !rready"
+evidence e-wave provenance deterministic_observation cite stall_inject.sv:40 parent e-div
+evidence e-det provenance deterministic_observation cite tb.sv:31 parent e-wave note "detection site, not owner"
+```
+
+An evidence row may name only one parent and cannot be its own parent.
+
+#### Id resolution
+
+Every evidence reference — `claim ... evidence <id>`, `bind ... evidence <id>`,
+`evidence ... parent <id>` — must land on an `evidence`, `coverage`, or `regview` id declared
+in the same document, or on an `omitted evidence:<id>` row. Otherwise the parse fails naming
+the referrer and the id. Declaration order does not matter. Ids are unique across `evidence`,
+`coverage`, and `regview`; claim ids are unique among claims. A duplicate fails the parse.
+
+#### coverage
+
+```
+coverage <id> tool <atom> [version <atom>] [testbench <atom>] [seed <atom>] [revision <atom>] file <path> [<kind> <hit>/<total>]... [artifact <path> sha256 <digest>]... @ <db>:<line>
+```
+
+A scoped coverage observation. It is evidence, not a parallel ontology: its id is referenced
+from `claim ... evidence <id>` and from `evidence ... parent <id>` exactly like an `evidence`
+id. Each metric is `<kind> <hit>/<total>` for the named file; kind is an identifier and
+tool-defined (`line`, `toggle`, `branch`, `expr`, UCIS kinds such as `assertion`). A kind
+may appear once. `artifact ... sha256 ...` pins the inputs that produced the run. The trailing
+cite is the coverage database the numbers were read from. Uncovered sites are ordinary
+`evidence ... cite <file>:<line> parent <coverage-id>` rows:
+
+```
+coverage cov-up tool verilator version 5.050 testbench testbench.v revision 0836050971b3 file picorv32.v line 167/180 toggle 6933/8630 artifact picorv32.v sha256 0836050971b3c6cdd28ac3b1e5719a67fb645161912bef1e472e63995ceb0622 @ coverage.dat:1
+evidence cov-up-uncov-208 provenance deterministic_observation cite picorv32.v:208 parent cov-up
+claim cov-up-line subject picorv32.v predicate verilator_line_points_hit value 167/180 validity supported scope "testbench=upstream verilator=5.050 annotate_min=1" revision 0836050971b3 producer coverage evidence cov-up
+```
+
+Coverage is evidence about exercised behaviour, not proof the specification is right.
+
+#### regview
+
+```
+regview <id> view <identifier> [golden] register <atom> [field <atom>] offset <hex> [bit <int>] [access read|write|read_write] @ path:line [@ path:line]...
+```
+
+A register as one artifact view sees it. `view` names the artifact class (`rdl`, `header`,
+`ipxact`, `firmware`, `rtl`). `golden` marks the authoritative source view; a generated
+header is never assumed golden. `bit` is the field's lsb inside the register. `access` is the
+observed use at that site (a firmware store is `write`). One or more `@ path:line` cites: the
+register line and the field line may differ in the source. Match or mismatch is a plain
+`claim` over two regview ids, and the typed link between them is a `bind ... relation`:
+
+```
+regview e-rdl-ctrl view rdl golden register SHA256_CTRL field INIT offset 0x00000010 bit 0 @ sha256_reg.rdl:95 @ sha256_reg.rdl:77
+regview e-fw-ctrl view firmware register SHA256_CTRL field INIT offset 0x00000014 bit 1 access write @ sha256_fw.c:12
+bind rdl:SHA256_CTRL -> firmware:SHA256_CTRL relation heuristically_matches proposed producer firmware evidence e-rdl-ctrl evidence e-fw-ctrl
+claim c-reg-mismatch subject SHA256_CTRL predicate offset_and_lsb_match_golden_rdl value false validity refuted evidence e-rdl-ctrl evidence e-fw-ctrl
+```
+
+#### omitted
+
+```
+omitted <node_ref> reason <atom> [classification <atom>]
+```
+
+The manifest row for material a filtered export left out (policy ceiling, context budget,
+unavailable adapter). A claim, bind, or parent may reference an omitted evidence id; the
+reader sees that the id exists and why it is absent. Not retrieved never looks like does
+not exist.
+
+```
+omitted evidence:e-log reason policy classification restricted
+```
 
 ## Extension
 
@@ -464,5 +580,10 @@ omit them still parse.
 The emitter produces a canonical form that is a fixed point:
 `emit(parse(emit(x))) == emit(parse(emit(parse(emit(x)))))`.
 
-Registers are sorted by (offset, name). Fields are sorted by lsb.
+Registers are sorted by (offset, name). Fields are sorted by lsb. `ext` rows are sorted by
+(vendor, key). Claims, evidence, coverage, regview, binds, and omitted rows keep document
+order. After the subject body the sections are `bind`, `claim`, `evidence`, `coverage`,
+`regview`, `omitted`, `finding`, each preceded by one blank line. Ids are emitted bare;
+other atoms are quoted when they hold whitespace, `"`, `@`, or `-` (so `AXI4-Lite` and
+`"ot-hops"` are quoted, `e-wave` is not).
 This ensures two runs on the same design produce identical output.

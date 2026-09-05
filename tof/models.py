@@ -6,11 +6,42 @@ from pydantic import BaseModel, field_validator, model_validator
 
 # Object ids are barewords: any run without whitespace or '"'. They are never quoted on emit.
 _REF_ID_RE = re.compile(r'^[^\s"]+$')
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_$]*$")
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+# Typed relation vocabulary for `bind ... relation`. See rules 069/089 (identity and cross-domain mapping).
+# `member_of` is containment read from a netlist/hierarchy artifact, not a cross-view lowering.
+MAPPING_RELATIONS = frozenset(
+    {
+        "exact",
+        "derived_from",
+        "lowered_to",
+        "split_into",
+        "merged_from",
+        "replicated_as",
+        "optimized_into",
+        "aliases",
+        "heuristically_matches",
+        "member_of",
+    }
+)
 
 
 def require_ref_id(value: str) -> str:
     if not _REF_ID_RE.match(value) or value == "@":
         raise ValueError(f"id must be a bareword without whitespace or '\"', got {value!r}")
+    return value
+
+
+def require_identifier(value: str) -> str:
+    if not _IDENTIFIER_RE.match(value):
+        raise ValueError(f"expected identifier (letter or _, then letters/digits/_/$), got {value!r}")
+    return value
+
+
+def require_relation(value: str) -> str:
+    if value not in MAPPING_RELATIONS:
+        raise ValueError(f"unknown relation {value!r}; expected one of {', '.join(sorted(MAPPING_RELATIONS))}")
     return value
 
 
@@ -67,11 +98,14 @@ class FindingSeverity(str, Enum):
 
 
 class BindTrust(str, Enum):
+    EXACT = "exact"
     CONFIRMED = "confirmed"
     PROPOSED = "proposed"
 
 
 class NodeKind(str, Enum):
+    """Well-known node kinds. The grammar accepts any identifier as a kind; these are the documented ones."""
+
     REGISTER = "register"
     FIELD = "field"
     PORT = "port"
@@ -100,6 +134,20 @@ class NodeKind(str, Enum):
     CLUSTER = "cluster"
     FOCUS = "focus"
     OBJECT = "object"
+    RTL = "rtl"
+    SOURCE = "source"
+    SYNTH = "synth"
+    STA = "sta"
+    OPENDB = "opendb"
+    RDL = "rdl"
+    HEADER = "header"
+    IPXACT = "ipxact"
+    FIRMWARE = "firmware"
+    COVERAGE = "coverage"
+    REGVIEW = "regview"
+    LOG = "log"
+    REPORT = "report"
+    TESTBENCH = "testbench"
 
 
 class EnumUsage(str, Enum):
@@ -504,6 +552,7 @@ class Cluster(BaseModel):
 
 class FailSnapshot(BaseModel):
     test: str
+    revision: str | None = None
     seed: str | None = None
     stage: str | None = None
     tool: str | None = None
@@ -513,6 +562,7 @@ class FailSnapshot(BaseModel):
     clusters: list[Cluster] = []
     filesets: list[FileSet] = []
     files: list[FileRef] = []
+    extensions: list[TypedExtension] = []
 
 
 class Finding(BaseModel):
@@ -560,20 +610,45 @@ TOF_EXTRACTOR = "tapeout-format@1"
 
 
 class NodeRef(BaseModel):
-    kind: NodeKind
+    kind: str
     name: str
 
+    @field_validator("kind")
+    @classmethod
+    def kind_is_identifier(cls, value: str) -> str:
+        return require_identifier(value)
+
+    @field_validator("name")
+    @classmethod
+    def name_is_bareword(cls, value: str) -> str:
+        return require_ref_id(value)
+
     def __str__(self) -> str:
-        return f"{self.kind.value}:{self.name}"
+        return f"{self.kind}:{self.name}"
 
 
 class Bind(BaseModel):
     source: NodeRef
     target: NodeRef
+    relation: str | None = None
     value: int | None = None
     confidence: float | None = None
     trust: BindTrust = BindTrust.CONFIRMED
+    producer: str | None = None
+    valid_from: str | None = None
+    valid_until: str | None = None
+    evidence_ids: list[str] = []
     provenance: Provenance | None = None
+
+    @field_validator("relation")
+    @classmethod
+    def relation_known(cls, value: str | None) -> str | None:
+        return None if value is None else require_relation(value)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def evidence_ids_are_barewords(cls, value: list[str]) -> list[str]:
+        return [require_ref_id(v) for v in value]
 
 
 class ClaimFact(BaseModel):
@@ -584,6 +659,9 @@ class ClaimFact(BaseModel):
     validity: str
     evidence_ids: list[str] = []
     ownership: str | None = None
+    scope: str | None = None
+    revision: str | None = None
+    producer: str | None = None
     source: Provenance | None = None
 
     @field_validator("claim_id")
@@ -604,17 +682,152 @@ class ClaimFact(BaseModel):
 
 
 class EvidenceFact(BaseModel):
+    """`cite` is the canonical cite text. For wave cites the structured fields are authoritative on emit."""
+
     evidence_id: str
     provenance: str
     cite: str
     note: str = ""
     wave_signal: str | None = None
     wave_time: int | None = None
+    wave_time_hi: int | None = None
+    parent: str | None = None
 
     @field_validator("evidence_id")
     @classmethod
     def evidence_id_is_bareword(cls, value: str) -> str:
         return require_ref_id(value)
+
+    @field_validator("parent")
+    @classmethod
+    def parent_is_bareword(cls, value: str | None) -> str | None:
+        return None if value is None else require_ref_id(value)
+
+    @model_validator(mode="after")
+    def wave_window_is_ordered(self) -> "EvidenceFact":
+        if self.wave_time_hi is not None:
+            if self.wave_time is None or self.wave_signal is None:
+                raise ValueError("wave window requires wave_signal and wave_time")
+            if self.wave_time_hi < self.wave_time:
+                raise ValueError(f"wave window hi < lo: {self.wave_time}-{self.wave_time_hi}")
+        return self
+
+    def wave_cite(self) -> str | None:
+        if self.wave_signal is None or self.wave_time is None:
+            return None
+        span = str(self.wave_time) if self.wave_time_hi is None else f"{self.wave_time}-{self.wave_time_hi}"
+        return f"wave {self.wave_signal} time {span}"
+
+
+class CoverageMetric(BaseModel):
+    kind: str
+    hit: int
+    total: int
+
+    @field_validator("kind")
+    @classmethod
+    def kind_is_identifier(cls, value: str) -> str:
+        return require_identifier(value)
+
+    @model_validator(mode="after")
+    def hit_within_total(self) -> "CoverageMetric":
+        if self.hit < 0 or self.total < 0 or self.hit > self.total:
+            raise ValueError(f"coverage metric hit/total must satisfy 0 <= hit <= total, got {self.hit}/{self.total}")
+        return self
+
+
+class ArtifactDigest(BaseModel):
+    path: str
+    sha256: str
+
+    @field_validator("sha256")
+    @classmethod
+    def sha256_is_64_hex(cls, value: str) -> str:
+        if not _SHA256_RE.match(value):
+            raise ValueError(f"sha256 must be 64 hex digits, got {value!r}")
+        return value
+
+
+class CoverageFact(BaseModel):
+    """Scoped coverage observation. Counts as evidence: claims and evidence parents may reference `coverage_id`."""
+
+    coverage_id: str
+    tool: str
+    version: str | None = None
+    testbench: str | None = None
+    seed: str | None = None
+    revision: str | None = None
+    file: str
+    metrics: list[CoverageMetric] = []
+    artifacts: list[ArtifactDigest] = []
+    source: Provenance
+
+    @field_validator("coverage_id")
+    @classmethod
+    def coverage_id_is_bareword(cls, value: str) -> str:
+        return require_ref_id(value)
+
+    @field_validator("source")
+    @classmethod
+    def source_has_line(cls, value: Provenance) -> Provenance:
+        if value.line is None:
+            raise ValueError("coverage cite requires path:line")
+        return value
+
+    @model_validator(mode="after")
+    def metric_kinds_unique(self) -> "CoverageFact":
+        kinds = [m.kind for m in self.metrics]
+        if len(kinds) != len(set(kinds)):
+            raise ValueError(f"duplicate coverage metric kind in {kinds}")
+        return self
+
+
+class RegisterAccess(str, Enum):
+    READ = "read"
+    WRITE = "write"
+    READ_WRITE = "read_write"
+
+
+class RegisterViewFact(BaseModel):
+    """A register as one artifact view sees it. `golden` marks the authoritative source view only."""
+
+    regview_id: str
+    view: str
+    golden: bool = False
+    register_ref: str
+    field_ref: str | None = None
+    offset: int
+    bit: int | None = None
+    access: RegisterAccess | None = None
+    sources: list[Provenance]
+
+    @field_validator("regview_id")
+    @classmethod
+    def regview_id_is_bareword(cls, value: str) -> str:
+        return require_ref_id(value)
+
+    @field_validator("view")
+    @classmethod
+    def view_is_identifier(cls, value: str) -> str:
+        return require_identifier(value)
+
+    @field_validator("sources")
+    @classmethod
+    def sources_are_lined(cls, value: list[Provenance]) -> list[Provenance]:
+        if not value:
+            raise ValueError("regview requires at least one @ path:line cite")
+        for src in value:
+            if src.line is None:
+                raise ValueError("regview cite requires path:line")
+        return value
+
+
+class OmittedFact(BaseModel):
+    """Manifest row for material a filtered export left out. Never a silent downgrade."""
+
+    ref: NodeRef
+    reason: str
+    classification: str | None = None
 
 
 class TapeoutDocument(BaseModel):
@@ -630,3 +843,6 @@ class TapeoutDocument(BaseModel):
     findings: list[Finding] = []
     claims: list[ClaimFact] = []
     evidence: list[EvidenceFact] = []
+    coverage: list[CoverageFact] = []
+    regviews: list[RegisterViewFact] = []
+    omitted: list[OmittedFact] = []

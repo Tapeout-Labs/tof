@@ -18,7 +18,9 @@ ip_stmt        = "ip" , WS , atom ,
 
 soc_stmt       = "soc" , [ WS , identifier ] , NL ;
 
-fail_stmt      = "fail" , WS , dotted_name ,
+(* revision is the engineering revision the facts below are scoped to (070 rule 1). *)
+fail_stmt      = "fail" , WS , atom ,
+                 [ WS , "revision" , WS , atom ] ,
                  [ WS , "seed" , WS , atom ] ,
                  [ WS , "stage" , WS , fail_stage ] ,
                  [ WS , "tool" , WS , atom ] , NL ;
@@ -31,10 +33,14 @@ fail_statement = event_stmt
                | cluster_stmt
                | file_stmt
                | fileset_stmt
+               | ext_stmt
                | finding_stmt
                | bind_stmt
                | claim_stmt
                | evidence_stmt
+               | coverage_stmt
+               | regview_stmt
+               | omitted_stmt
                | COMMENT
                | BLANK ;
 
@@ -74,6 +80,9 @@ statement      = module_stmt
                | finding_stmt
                | claim_stmt
                | evidence_stmt
+               | coverage_stmt
+               | regview_stmt
+               | omitted_stmt
                | COMMENT
                | BLANK ;
 
@@ -246,23 +255,39 @@ vplan_stmt     = "vplan" , WS , atom , WS , quoted_string ,
 (* Cross-artifact relationships and review results                     *)
 (* ------------------------------------------------------------------ *)
 
+(* A bind is the one relationship verb. `relation` types the edge (069/089 vocabulary);
+   a bind without `relation` is an untyped association from the IP-review era.
+   `producer` is the tool/workflow that asserted the edge; `valid_from`/`valid_until` are
+   revision identities bounding when it held; `evidence` ids point at the observation
+   the edge rests on and must resolve to an `evidence`/`coverage`/`regview` id or an
+   `omitted evidence:<id>` row in the same document. *)
 bind_stmt      = "bind" , WS , node_ref , WS , "->" , WS , node_ref ,
+                 [ WS , "relation" , WS , relation_token ] ,
                  [ WS , "value" , WS , hex_number ] ,
                  [ WS , "confidence" , WS , FLOAT ] ,
                  [ WS , trust_tier ] ,
+                 [ WS , "producer" , WS , atom ] ,
+                 [ WS , "valid_from" , WS , atom ] ,
+                 [ WS , "valid_until" , WS , atom ] ,
+                 { WS , "evidence" , WS , ref_id } ,
                  [ src ] , NL ;
+
+relation_token = "exact" | "derived_from" | "lowered_to" | "split_into" | "merged_from"
+               | "replicated_as" | "optimized_into" | "aliases" | "heuristically_matches"
+               | "member_of" ;
 
 (* The name is everything after the first ':' — a bareword, so tool-native handles such as `_87_` or `e-wave` fit. *)
 node_ref       = node_kind , ":" , ref_id ;
 
-node_kind      = "register" | "field" | "port" | "interrupt" | "reset"
-               | "clock" | "param" | "define" | "assertion" | "region"
-               | "wrapper" | "vplan" | "signal"
-               | "bus" | "protocol" | "mode" | "fileset" | "block" | "file"
-               | "claim" | "evidence" | "attempt" | "event" | "wave"
-               | "ticket" | "cluster" | "focus" | "object" ;
+(* The kind is a view/stage namespace and is open: every tool view (`rtl`, `synth`, `sta`,
+   `opendb`, `rdl`, `header`, `firmware`, `coverage`, ...) would otherwise need a grammar
+   change. Well-known kinds are listed in docs/format.md; `NodeKind` in tof/models.py names them. *)
+node_kind      = identifier ;
 
-trust_tier     = "confirmed" | "proposed" ;
+(* exact — same object by construction (deterministic identity)
+   confirmed — deterministic structural evidence, non-identity
+   proposed — AI/heuristic output, requires human review *)
+trust_tier     = "exact" | "confirmed" | "proposed" ;
 
 (* ------------------------------------------------------------------ *)
 (* Fail / sim-ticket facts                                             *)
@@ -329,18 +354,31 @@ finding_severity = "blocking" | "warning" | "info" ;
 (* Engineering-state facts (additive; optional on ip/soc/fail)         *)
 (* ------------------------------------------------------------------ *)
 
-(* validity supported|refuted requires at least one evidence id. A ticket is not evidence. *)
+(* validity supported|refuted requires at least one evidence id. A ticket is not evidence.
+   Every `evidence` id must resolve to an `evidence`/`coverage`/`regview` id or an
+   `omitted evidence:<id>` row in the same document. `scope` is the domain scope needed to
+   interpret the value (corner, testbench, mode); `revision` the engineering revision;
+   `producer` the tool/workflow/human that asserted it. *)
 claim_stmt     = "claim" , WS , ref_id , WS , "subject" , WS , atom ,
                  WS , "predicate" , WS , atom , WS , "value" , WS , atom ,
                  WS , "validity" , WS , validity_token ,
                  [ WS , "ownership" , WS , atom ] ,
+                 [ WS , "scope" , WS , atom ] ,
+                 [ WS , "revision" , WS , atom ] ,
+                 [ WS , "producer" , WS , atom ] ,
                  { WS , "evidence" , WS , ref_id } , [ src ] , NL ;
 
+(* `parent` links a hop to the evidence it was reached from
+   (first divergence -> source -> detection site). It must resolve like a claim's evidence id. *)
 evidence_stmt  = "evidence" , WS , ref_id , WS , "provenance" , WS , provenance_token ,
-                 WS , "cite" , WS , cite_ref , [ WS , "note" , WS , quoted_string ] , NL ;
+                 WS , "cite" , WS , cite_ref ,
+                 [ WS , "parent" , WS , ref_id ] ,
+                 [ WS , "note" , WS , quoted_string ] , NL ;
 
+(* A wave cite is a signal at one time or over a closed window lo-hi (lo <= hi). Times are
+   decimal on the run's time base; never `artifact=signal, line=time`. *)
 cite_ref       = path , ":" , NONZERO_INTEGER
-               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER ;
+               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER , [ "-" , INTEGER ] ;
 
 validity_token = "supported" | "refuted" | "inconclusive" | "stale" | "conflicted"
                | "unresolved" | "insufficient_evidence" | "blocked_by_policy"
@@ -348,6 +386,46 @@ validity_token = "supported" | "refuted" | "inconclusive" | "stale" | "conflicte
 
 provenance_token = "deterministic_observation" | "human_assertion"
                  | "agent_inference" | "derived_analysis" ;
+
+(* Coverage is evidence about exercised behaviour, scoped to tool, version, testbench, seed
+   and revision. It is not a parallel ontology: a coverage id is referenced from `claim ...
+   evidence <id>` and from `evidence ... parent <id>` exactly like an `evidence` id. Metrics
+   are `<kind> <hit>/<total>` per file; kind is tool-defined (`line`, `toggle`, `branch`,
+   `expr`, UCIS kinds). `artifact <path> sha256 <digest>` pins the inputs that produced
+   the run. The trailing cite is the coverage database the numbers were read from.
+   Uncovered sites are separate `evidence ... cite <file>:<line> parent <coverage-id>` rows. *)
+coverage_stmt  = "coverage" , WS , ref_id , WS , "tool" , WS , atom ,
+                 [ WS , "version" , WS , atom ] ,
+                 [ WS , "testbench" , WS , atom ] ,
+                 [ WS , "seed" , WS , atom ] ,
+                 [ WS , "revision" , WS , atom ] ,
+                 WS , "file" , WS , path ,
+                 { WS , cov_metric } ,
+                 { WS , "artifact" , WS , path , WS , "sha256" , WS , SHA256_HEX } ,
+                 cited_src , NL ;
+
+cov_metric     = identifier , WS , INTEGER , "/" , INTEGER ;          (* hit/total, hit <= total *)
+
+(* A register as one artifact view sees it. `view` names the artifact class (`rdl`, `header`,
+   `ipxact`, `firmware`, `rtl`); `golden` marks the authoritative source view — the generated
+   header is never assumed golden. `bit` is the field's lsb inside the register; `access`
+   is the observed use (firmware store = write). One or more `@ path:line` cites: the
+   register line and the field line may differ in the source. Match/mismatch is a plain
+   `claim` over two regview ids; the typed link is a `bind ... relation` between them. *)
+regview_stmt   = "regview" , WS , ref_id , WS , "view" , WS , identifier ,
+                 [ WS , "golden" ] ,
+                 WS , "register" , WS , atom ,
+                 [ WS , "field" , WS , atom ] ,
+                 WS , "offset" , WS , hex_number ,
+                 [ WS , "bit" , WS , INTEGER ] ,
+                 [ WS , "access" , WS , ( "read" | "write" | "read_write" ) ] ,
+                 cited_src , { cited_src } , NL ;
+
+(* A policy- or budget-filtered export names what it left out (065 rule 8, 101 rule 12).
+   A claim/bind/parent may reference an omitted evidence id; it may not reference an id that
+   is neither declared nor omitted. *)
+omitted_stmt   = "omitted" , WS , node_ref , WS , "reason" , WS , atom ,
+                 [ WS , "classification" , WS , atom ] , NL ;
 
 (* ------------------------------------------------------------------ *)
 (* Terminals                                                           *)
@@ -388,6 +466,8 @@ INTEGER        = DIGIT , { DIGIT } ;
 
 NONZERO_DIGIT   = "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
 NONZERO_INTEGER = NONZERO_DIGIT , { DIGIT } ;
+
+SHA256_HEX     = 64 * HEX_DIGIT ;
 
 FIELD_INDENT   = "  " ;
 

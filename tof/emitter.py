@@ -6,10 +6,13 @@ from tof.models import (
     Bind,
     BindTrust,
     BusInterface,
+    ClaimFact,
     ClockDomain,
     Cluster,
     ConnectionStyle,
+    CoverageFact,
     Event,
+    EvidenceFact,
     FailSnapshot,
     FieldAccess,
     FileRef,
@@ -17,6 +20,7 @@ from tof.models import (
     Finding,
     IpSnapshot,
     Mode,
+    OmittedFact,
     Port,
     PortTiming,
     Protocol,
@@ -24,6 +28,7 @@ from tof.models import (
     Provenance,
     Register,
     RegisterBlock,
+    RegisterViewFact,
     SocSnapshot,
     TapeoutDocument,
     Ticket,
@@ -415,12 +420,22 @@ def _join_pairs(pairs: dict[str, int | str]) -> str:
 
 def emit_bind(bind: Bind) -> str:
     line = f"bind {bind.source} -> {bind.target}"
+    if bind.relation is not None:
+        line += f" relation {bind.relation}"
     if bind.value is not None:
         line += f" value {_hex(bind.value)}"
     if bind.confidence is not None:
         line += f" confidence {bind.confidence:g}"
-    if bind.trust == BindTrust.PROPOSED:
-        line += " proposed"
+    if bind.trust != BindTrust.CONFIRMED:
+        line += f" {bind.trust.value}"
+    if bind.producer:
+        line += f" producer {_quote(bind.producer)}"
+    if bind.valid_from:
+        line += f" valid_from {_quote(bind.valid_from)}"
+    if bind.valid_until:
+        line += f" valid_until {_quote(bind.valid_until)}"
+    for eid in bind.evidence_ids:
+        line += f" evidence {eid}"
     return line + _src(bind.provenance)
 
 
@@ -492,9 +507,13 @@ def emit_review(
     return base.rstrip("\n") + "\n\n" + "\n\n".join(sections) + "\n"
 
 
-def emit_fail(snapshot: FailSnapshot) -> str:
+def emit_fail(snapshot: FailSnapshot, *, revision: str | None = None) -> str:
+    """`revision` overrides `snapshot.revision`; `emit_document` passes the document revision through."""
     lines: list[str] = [f"tapeout {TOF_VERSION}"]
     header = f"fail {_quote(snapshot.test)}"
+    rev = revision if revision is not None else snapshot.revision
+    if rev is not None:
+        header += f" revision {_quote(rev)}"
     if snapshot.seed is not None:
         header += f" seed {_quote(snapshot.seed)}"
     if snapshot.stage is not None:
@@ -512,8 +531,10 @@ def emit_fail(snapshot: FailSnapshot) -> str:
         lines.append(_emit_fileset(fileset))
     for ref in snapshot.files:
         lines.append(_emit_file(ref))
+    for ext in sorted(snapshot.extensions, key=lambda e: (e.vendor, e.key)):
+        lines.append(_emit_ext(ext))
     if snapshot.tickets or snapshot.clusters:
-        if snapshot.events or snapshot.waves or snapshot.filesets or snapshot.files:
+        if snapshot.events or snapshot.waves or snapshot.filesets or snapshot.files or snapshot.extensions:
             lines.append("")
         for ticket in snapshot.tickets:
             lines.append(_emit_ticket(ticket))
@@ -566,7 +587,7 @@ def _emit_cluster(cluster: Cluster) -> str:
     return line + _src(cluster.source)
 
 
-def _emit_claim(claim) -> str:
+def _emit_claim(claim: ClaimFact) -> str:
     if claim.validity in {"supported", "refuted"} and not claim.evidence_ids:
         raise ValueError("cannot emit validity supported/refuted without evidence")
     line = (
@@ -575,15 +596,66 @@ def _emit_claim(claim) -> str:
     )
     if claim.ownership:
         line += f" ownership {_quote(claim.ownership)}"
+    if claim.scope:
+        line += f" scope {_quote(claim.scope)}"
+    if claim.revision:
+        line += f" revision {_quote(claim.revision)}"
+    if claim.producer:
+        line += f" producer {_quote(claim.producer)}"
     for eid in claim.evidence_ids:
         line += f" evidence {eid}"
     return line + _src(claim.source)
 
 
-def _emit_evidence(ev) -> str:
-    line = f"evidence {ev.evidence_id} provenance {ev.provenance} cite {ev.cite}"
+def _emit_evidence(ev: EvidenceFact) -> str:
+    cite = ev.wave_cite() or ev.cite
+    line = f"evidence {ev.evidence_id} provenance {ev.provenance} cite {cite}"
+    if ev.parent:
+        line += f" parent {ev.parent}"
     if ev.note:
         line += f" note {_quote_always(ev.note)}"
+    return line
+
+
+def _emit_coverage(cov: CoverageFact) -> str:
+    line = f"coverage {cov.coverage_id} tool {_quote(cov.tool)}"
+    if cov.version:
+        line += f" version {_quote(cov.version)}"
+    if cov.testbench:
+        line += f" testbench {_quote(cov.testbench)}"
+    if cov.seed:
+        line += f" seed {_quote(cov.seed)}"
+    if cov.revision:
+        line += f" revision {_quote(cov.revision)}"
+    line += f" file {_quote_path(cov.file)}"
+    for metric in cov.metrics:
+        line += f" {metric.kind} {metric.hit}/{metric.total}"
+    for artifact in cov.artifacts:
+        line += f" artifact {_quote_path(artifact.path)} sha256 {artifact.sha256}"
+    return line + _src(cov.source)
+
+
+def _emit_regview(view: RegisterViewFact) -> str:
+    line = f"regview {view.regview_id} view {view.view}"
+    if view.golden:
+        line += " golden"
+    line += f" register {_quote(view.register_ref)}"
+    if view.field_ref:
+        line += f" field {_quote(view.field_ref)}"
+    line += f" offset {_hex(view.offset)}"
+    if view.bit is not None:
+        line += f" bit {view.bit}"
+    if view.access is not None:
+        line += f" access {view.access.value}"
+    for src in view.sources:
+        line += _src(src)
+    return line
+
+
+def _emit_omitted(row: OmittedFact) -> str:
+    line = f"omitted {row.ref} reason {_quote(row.reason)}"
+    if row.classification:
+        line += f" classification {_quote(row.classification)}"
     return line
 
 
@@ -593,7 +665,7 @@ def emit_document(doc: TapeoutDocument) -> str:
     elif doc.subject_kind == "soc" and doc.soc is not None:
         base = emit_soc(doc.soc, name=doc.subject_name)
     elif doc.subject_kind == "fail" and doc.fail is not None:
-        base = emit_fail(doc.fail)
+        base = emit_fail(doc.fail, revision=doc.fail.revision or doc.revision)
     else:
         base = f"tapeout {TOF_VERSION}\n{doc.subject_kind}\n"
 
@@ -612,11 +684,23 @@ def emit_document(doc: TapeoutDocument) -> str:
     if doc.evidence:
         extra.append("")
         extra.extend(_emit_evidence(e) for e in doc.evidence)
+    if doc.coverage:
+        extra.append("")
+        extra.extend(_emit_coverage(c) for c in doc.coverage)
+    if doc.regviews:
+        extra.append("")
+        extra.extend(_emit_regview(r) for r in doc.regviews)
+    if doc.omitted:
+        extra.append("")
+        extra.extend(_emit_omitted(o) for o in doc.omitted)
     if doc.findings:
         extra.append("")
         extra.extend(emit_finding(f) for f in doc.findings)
     if extra:
-        return base.rstrip("\n") + "\n" + "\n".join(extra).lstrip("\n") + "\n"
+        body = base.rstrip("\n")
+        # A header-only base (no snapshot body) gets one blank line before the first fact section.
+        sep = "\n\n" if body.count("\n") < 2 else "\n"
+        return body + sep + "\n".join(extra).lstrip("\n") + "\n"
     return base
 
 

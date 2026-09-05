@@ -48,6 +48,25 @@ ticket blame tb confidence 0.82 owner dv cluster 7f3a
 finding TKT-001 blocking "scoreboard expected add, DUT subtracted" @ rtl/alu_pipe.sv:42
 ```
 
+Engineering state on a fail: hops as evidence with a parent, a wave window cite, typed
+edges with producer and revision validity, and claims scoped to a revision. This block is a
+syntax sampler that parses; the per-design examples are `examples/stall_fail.tapeout`,
+`examples/picorv32_coverage.tapeout`, and `examples/sha256_regview.tapeout`:
+
+```
+tapeout 1
+fail stall_tb.dut_bug revision b16f2be75d2f stage sim tool verilator
+
+evidence e-div provenance deterministic_observation cite wave stall_tb.u_dut.rdata_o time 25-35 note "rdata_o 0xa5 -> 0x5a while rvalid && !rready"
+evidence e-wave provenance deterministic_observation cite stall_inject.sv:40 parent e-div
+evidence e-det provenance deterministic_observation cite tb.sv:31 parent e-wave note "detection site, not owner"
+claim ot-hops-claim subject failure predicate ownership value rtl_dut validity supported ownership rtl_dut revision b16f2be75d2f producer investigate evidence e-wave
+bind evidence:e-wave -> evidence:e-div relation derived_from exact producer investigate valid_from b16f2be75d2f evidence e-wave
+coverage cov-up tool verilator version 5.050 testbench testbench.v revision 0836050971b3 file picorv32.v line 167/180 toggle 6933/8630 @ coverage.dat:1
+regview e-rdl-ctrl view rdl golden register SHA256_CTRL field INIT offset 0x00000010 bit 0 @ sha256_reg.rdl:95
+omitted evidence:e-log reason policy classification restricted
+```
+
 ## Install
 
 ```
