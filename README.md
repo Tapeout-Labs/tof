@@ -29,7 +29,23 @@ reset rst_ni polarity active_low @ rtl/dma_top.sv:4
 bind field:dma_regs.CONTROL.EN -> define:DMA_CONTROL_EN_MASK value 0x00000001 confirmed
 bind bus:axi_s -> bus:noc_m0 confirmed
 
-finding REG-001 confirmed blocking "CONTROL.MODE reset changed" before 0x0 after 0x2 register dma_regs.CONTROL field MODE @ dma.rdl:18
+finding REG-001 blocking "CONTROL.MODE reset changed" before 0x0 after 0x2 register dma_regs.CONTROL field MODE @ dma.rdl:18
+```
+
+A fail ticket:
+
+```
+tapeout 1
+fail alu_pipe.directed seed 1 stage sim tool verilator
+
+event error time 75000 component tb.scoreboard tag MISCMP expected 0x0100 actual 0x00ff @ tb/alu_pipe_tb.sv:88
+wave dut.result_o time 75000 value 0x00ff
+wave dut.opcode time 75000 value 0x0
+file sim.log fileset fail
+file wave.fst fileset fail
+
+ticket blame tb confidence 0.82 owner dv cluster 7f3a
+finding TKT-001 blocking "scoreboard expected add, DUT subtracted" @ rtl/alu_pipe.sv:42
 ```
 
 ## Install

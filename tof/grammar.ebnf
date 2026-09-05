@@ -1,49 +1,42 @@
-(*
- * Tapeout Object Format (.tapeout) — formal grammar, version 1.
- *
- * Copyright (C) 2026 Tapeout Labs. All Rights Reserved.
- *
- * The .tapeout format is the canonical, flat-text representation of hardware
- * integration data. It normalizes SystemVerilog, SystemRDL, IP-XACT, hjson,
- * and firmware headers into ONE representation designed for three consumers:
- *
- *   1. LLMs        — zero nesting, one fact per line, no structural tokens wasted
- *   2. Humans      — readable cold in a git diff, no lookup tables, full keywords
- *   3. Machines    — deterministic grammar, hand-written recursive-descent parser
- *
- * Design rules (deliberate, do not "optimize" them away):
- *   - ONE fact per line. Permitted nesting is `field` under `register`
- *     (exactly two-space indent) AND `enum` under `field` (exactly four-space
- *     indent). No other nesting.
- *   - Full keywords, never dictionary codes. LLM tokenizers price "register"
- *     and "R" identically; abbreviations only destroy readability.
- *   - Optional attributes are keyword-prefixed and order-fixed, so a statement
- *     can omit any of them without positional ambiguity.
- *   - Every statement may carry a source annotation: `@ path:line`.
- *   - Numbers that represent hardware values (offsets, resets, masks, bases)
- *     are hexadecimal with an explicit 0x prefix. Counts and indices are decimal.
- *   - Cross-artifact relationships are explicit `bind` statements carrying a
- *     trust tier — `confirmed` (deterministic evidence) or `proposed` (AI,
- *     requires human review) — and a confidence in [0,1].
- *)
+(* Tapeout Object Format (.tapeout), version 1. *)
 
 (* ------------------------------------------------------------------ *)
 (* Document structure                                                  *)
 (* ------------------------------------------------------------------ *)
 
-tapeout_file   = tapeout_header , { statement } , EOF ;
-
-tapeout_header = version_stmt , subject_stmt ;
+tapeout_file   = version_stmt , ( ip_or_soc_body | fail_body ) , EOF ;
 
 version_stmt   = "tapeout" , WS , INTEGER , NL ;         (* format version, currently 1 *)
 
-subject_stmt   = ip_stmt | soc_stmt ;
+ip_or_soc_body = ( ip_stmt | soc_stmt ) , { statement } ;
 
-ip_stmt        = "ip" , WS , identifier ,
+fail_body      = fail_stmt , { fail_statement } ;
+
+ip_stmt        = "ip" , WS , atom ,
                  [ WS , "revision" , WS , atom ] ,
                  [ WS , "top" , WS , identifier ] , NL ;
 
 soc_stmt       = "soc" , [ WS , identifier ] , NL ;
+
+fail_stmt      = "fail" , WS , dotted_name ,
+                 [ WS , "seed" , WS , atom ] ,
+                 [ WS , "stage" , WS , fail_stage ] ,
+                 [ WS , "tool" , WS , atom ] , NL ;
+
+fail_stage     = "compile" | "elab" | "sim" ;
+
+fail_statement = event_stmt
+               | wave_stmt
+               | ticket_stmt
+               | cluster_stmt
+               | file_stmt
+               | fileset_stmt
+               | finding_stmt
+               | bind_stmt
+               | claim_stmt
+               | evidence_stmt
+               | COMMENT
+               | BLANK ;
 
 statement      = module_stmt
                | bus_interface_stmt
@@ -73,8 +66,14 @@ statement      = module_stmt
                | irqmap_stmt
                | region_stmt
                | vplan_stmt
+               | event_stmt
+               | wave_stmt
+               | ticket_stmt
+               | cluster_stmt
                | bind_stmt
                | finding_stmt
+               | claim_stmt
+               | evidence_stmt
                | COMMENT
                | BLANK ;
 
@@ -89,50 +88,48 @@ module_stmt    = "module" , WS , identifier ,
                  [ src ] , NL ;
 
 bus_interface_stmt = "bus" , WS , identifier ,
-                 WS , "protocol" , WS , atom ,              (* axi4_lite or "AXI4-Lite"; not a VLNV *)
-                 WS , bus_direction ,                        (* "slave" | "master" | "system" *)
-                 [ WS , "base" , WS , hex_number ] ,        (* address base for slave *)
-                 [ WS , "size" , WS , hex_number ] ,        (* address range *)
+                 WS , "protocol" , WS , atom ,
+                 WS , bus_direction ,
+                 [ WS , "base" , WS , hex_number ] ,
+                 [ WS , "size" , WS , hex_number ] ,
                  [ src ] , NL ;
 
 bus_direction  = "slave" | "master" | "system" ;
 
 port_stmt      = "port" , WS , identifier , WS , direction ,
-                 [ WS , bitrange ] ,                      (* omitted for 1-bit ports *)
-                 [ WS , "bus" , WS , identifier ] ,       (* which bus interface this port belongs to *)
-                 [ WS , "role" , WS , identifier ] ,      (* logical protocol signal this port maps to *)
-                 [ WS , "interface" , WS , identifier , [ "." , identifier ] ] , (* SV interface.modport *)
-                 [ WS , "unresolved" ] ,                  (* width could not be evaluated *)
+                 [ WS , bitrange ] ,
+                 [ WS , "bus" , WS , identifier ] ,
+                 [ WS , "role" , WS , identifier ] ,
+                 [ WS , "interface" , WS , identifier , [ "." , identifier ] ] ,
+                 [ WS , "unresolved" ] ,
                  [ src ] , NL ;
 
 direction      = "input" | "output" | "inout" ;
 
 register_stmt  = "register" , WS , identifier ,
                  WS , "offset" , WS , hex_number ,
-                 [ WS , "width" , WS , INTEGER ] ,        (* default 32 *)
-                 [ WS , "reset" , WS , hex_number ] ,     (* composed reset word *)
-                 [ WS , "count" , WS , INTEGER ] ,        (* array size *)
-                 [ WS , "stride" , WS , INTEGER ] ,       (* bytes between array elements *)
+                 [ WS , "width" , WS , INTEGER ] ,
+                 [ WS , "reset" , WS , hex_number ] ,
+                 [ WS , "count" , WS , INTEGER ] ,
+                 [ WS , "stride" , WS , INTEGER ] ,
                  [ WS , "block" , WS , dotted_name ] ,
                  [ WS , "owner" , WS , atom ] ,
                  [ src ] , NL ;
 
-(* field statements appear indented (exactly two spaces) under their register *)
 field_stmt     = FIELD_INDENT , "field" , WS , identifier , WS , bitrange ,
                  [ WS , "reset" , WS , hex_number ] ,
                  [ WS , "sw" , WS , access ] ,
                  [ WS , "hw" , WS , access ] ,
-                 [ WS , "alias_of" , WS , dotted_name ] ,      (* same bits as another field *)
-                 [ WS , "broadcast_to" , WS , dotted_name ] ,  (* a write here also writes there *)
+                 [ WS , "alias_of" , WS , dotted_name ] ,
+                 [ WS , "broadcast_to" , WS , dotted_name ] ,
                  [ src ] , NL ;
 
-(* enum values appear indented four spaces under their field *)
 enum_stmt      = ENUM_INDENT , "enum" , WS , identifier , WS , hex_number ,
-                 [ WS , quoted_string ] ,                 (* description *)
+                 [ WS , quoted_string ] ,
                  [ WS , "usage" , WS , ( "read" | "write" | "read_write" ) ] ,
                  [ src ] , NL ;
 
-ENUM_INDENT    = "    " ;                                  (* four spaces — under the field's two-space indent *)
+ENUM_INDENT    = "    " ;
 
 access         = "rw1c" | "rw1s" | "rw0c" | "rw" | "r" | "w" | "na" ;
 
@@ -166,7 +163,7 @@ clockdom_stmt  = "clockdom" , WS , identifier ,
 
 timing_stmt    = "timing" , WS , "port" , WS , identifier ,
                  WS , "clock" , WS , identifier ,
-                 WS , "delay" , WS , INTEGER ,            (* percent of clock cycle, 0-100 *)
+                 WS , "delay" , WS , INTEGER ,
                  [ WS , "edge" , WS , ( "rise" | "fall" ) ] ,
                  [ WS , "kind" , WS , ( "min" | "max" ) ] , [ src ] , NL ;
 
@@ -179,17 +176,16 @@ access_stmt    = "access" , WS , "field" , ":" , dotted_name ,
                  [ WS , "mode" , WS , identifier ] ,
                  [ src ] , NL ;
 
-(* alias_stmt also appends a confirmed field→field bind so the graph has one relationship type. *)
 alias_stmt     = "alias" , WS , "field" , ":" , dotted_name ,
                  WS , "of" , WS , "field" , ":" , dotted_name ,
                  [ src ] , NL ;
 
 ext_stmt       = "ext" , WS , "vendor" , WS , identifier ,
-                 WS , "key" , WS , identifier ,
+                 WS , "key" , WS , dotted_name ,
                  WS , "value" , WS , atom , [ src ] , NL ;
 
 interrupt_stmt = "interrupt" , WS , identifier ,
-                 [ WS , "width" , WS , INTEGER ] ,        (* default 1 *)
+                 [ WS , "width" , WS , INTEGER ] ,
                  [ WS , "dest" , WS , atom ] ,
                  [ WS , "irq" , WS , INTEGER ] ,
                  [ src ] , NL ;
@@ -217,7 +213,6 @@ connection_style = "named" | "positional" | "wildcard" | "empty" ;
 (* SoC integration facts                                               *)
 (* ------------------------------------------------------------------ *)
 
-(* a named port connection inside a wrapper instantiation *)
 connection_stmt = "connection" , WS , identifier , "." , identifier ,
                   WS , "->" , WS , atom ,
                   [ src ] , NL ;
@@ -251,59 +246,121 @@ vplan_stmt     = "vplan" , WS , atom , WS , quoted_string ,
 (* Cross-artifact relationships and review results                     *)
 (* ------------------------------------------------------------------ *)
 
-(* A bind is an explicit relationship between two artifacts.
-   `confirmed` binds carry deterministic structural evidence (parser-established).
-   `proposed` binds are AI output and REQUIRE human review before promotion. *)
 bind_stmt      = "bind" , WS , node_ref , WS , "->" , WS , node_ref ,
                  [ WS , "value" , WS , hex_number ] ,
                  [ WS , "confidence" , WS , FLOAT ] ,
                  [ WS , trust_tier ] ,
                  [ src ] , NL ;
 
-node_ref       = node_kind , ":" , dotted_name ;
+(* The name is everything after the first ':' — a bareword, so tool-native handles such as `_87_` or `e-wave` fit. *)
+node_ref       = node_kind , ":" , ref_id ;
 
 node_kind      = "register" | "field" | "port" | "interrupt" | "reset"
                | "clock" | "param" | "define" | "assertion" | "region"
                | "wrapper" | "vplan" | "signal"
-               | "bus" | "protocol" | "mode" | "fileset" | "block" | "file" ;
+               | "bus" | "protocol" | "mode" | "fileset" | "block" | "file"
+               | "claim" | "evidence" | "attempt" | "event" | "wave"
+               | "ticket" | "cluster" | "focus" | "object" ;
 
 trust_tier     = "confirmed" | "proposed" ;
 
-(* A finding is a review result: what changed and what it breaks. *)
+(* ------------------------------------------------------------------ *)
+(* Fail / sim-ticket facts                                             *)
+(* ------------------------------------------------------------------ *)
+
+event_stmt     = "event" , WS , event_severity ,
+                 [ WS , "time" , WS , INTEGER ] ,
+                 [ WS , "component" , WS , atom ] ,
+                 [ WS , "tag" , WS , atom ] ,
+                 [ WS , "expected" , WS , atom ] ,
+                 [ WS , "actual" , WS , atom ] ,
+                 [ WS , "message" , WS , atom ] ,
+                 cited_src , NL ;
+
+event_severity = "error" | "fatal" | "warning" ;
+
+wave_stmt      = "wave" , WS , signal_ref ,
+                 WS , "time" , WS , INTEGER ,
+                 WS , "value" , WS , atom ,
+                 [ src ] , NL ;
+
+(* Hierarchical signal name as the waveform names it (`stall_tb.u_dut.rdata_o`, `gen[0].q`). Quote when it holds whitespace or '"'. *)
+signal_ref     = atom ;
+
+ticket_stmt    = "ticket" , WS , "blame" , WS , blame_kind ,
+                 [ WS , "confidence" , WS , FLOAT ] ,
+                 [ WS , "owner" , WS , ticket_owner ] ,
+                 [ WS , "cluster" , WS , atom ] ,
+                 [ WS , "summary" , WS , quoted_string ] ,
+                 [ cited_src ] , NL ;
+
+blame_kind     = "rtl" | "tb" | "env" | "insufficient_evidence" ;
+
+ticket_owner   = "design" | "dv" | "infra" ;
+
+cluster_stmt   = "cluster" , WS , atom ,
+                 [ WS , "count" , WS , INTEGER ] ,
+                 [ WS , "signature" , WS , atom ] ,
+                 [ src ] , NL ;
+
 finding_stmt   = "finding" , WS , rule_id ,
-                 WS , finding_status , WS , finding_severity ,
-                 WS , quoted_string ,                     (* title *)
+                 WS , finding_severity ,
+                 WS , quoted_string ,
                  [ WS , "before" , WS , atom ] ,
                  [ WS , "after" , WS , atom ] ,
                  [ WS , "register" , WS , dotted_name ] ,
                  [ WS , "field" , WS , identifier ] ,
                  [ WS , "port" , WS , identifier ] ,
                  [ WS , "reset_sig" , WS , identifier ] ,
-                 [ WS , "candidate_reset_sig" , WS , identifier ] , (* part of finding_id identity *)
-                 [ WS , "offset" , WS , hex_number ] ,             (* register_offset (identity) *)
-                 [ WS , "offset_after" , WS , hex_number ] ,       (* register_offset_after *)
+                 [ WS , "candidate_reset_sig" , WS , identifier ] ,
+                 [ WS , "offset" , WS , hex_number ] ,
+                 [ WS , "offset_after" , WS , hex_number ] ,
                  [ WS , "confidence" , WS , FLOAT ] ,
-                 [ WS , "reasons" , WS , name_list ] ,             (* comma-separated reason codes *)
-                 [ WS , "desc" , WS , quoted_string ] ,            (* extended description when != title *)
-                 { src } , NL ;                           (* findings may cite several sources *)
+                 [ WS , "reasons" , WS , name_list ] ,
+                 [ WS , "desc" , WS , quoted_string ] ,
+                 { cited_src } , NL ;
 
 rule_id        = UPPER_IDENT , "-" , INTEGER
-               | UPPER_IDENT , "-" , UPPER_IDENT ;        (* e.g. REG-001, PORT-RENAME *)
-
-finding_status = "confirmed" | "proposed" | "unknown" ;
+               | UPPER_IDENT , "-" , UPPER_IDENT ;
 
 finding_severity = "blocking" | "warning" | "info" ;
+
+(* ------------------------------------------------------------------ *)
+(* Engineering-state facts (additive; optional on ip/soc/fail)         *)
+(* ------------------------------------------------------------------ *)
+
+(* validity supported|refuted requires at least one evidence id. A ticket is not evidence. *)
+claim_stmt     = "claim" , WS , ref_id , WS , "subject" , WS , atom ,
+                 WS , "predicate" , WS , atom , WS , "value" , WS , atom ,
+                 WS , "validity" , WS , validity_token ,
+                 [ WS , "ownership" , WS , atom ] ,
+                 { WS , "evidence" , WS , ref_id } , [ src ] , NL ;
+
+evidence_stmt  = "evidence" , WS , ref_id , WS , "provenance" , WS , provenance_token ,
+                 WS , "cite" , WS , cite_ref , [ WS , "note" , WS , quoted_string ] , NL ;
+
+cite_ref       = path , ":" , NONZERO_INTEGER
+               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER ;
+
+validity_token = "supported" | "refuted" | "inconclusive" | "stale" | "conflicted"
+               | "unresolved" | "insufficient_evidence" | "blocked_by_policy"
+               | "unavailable_capability" ;
+
+provenance_token = "deterministic_observation" | "human_assertion"
+                 | "agent_inference" | "derived_analysis" ;
 
 (* ------------------------------------------------------------------ *)
 (* Terminals                                                           *)
 (* ------------------------------------------------------------------ *)
 
-src            = WS , "@" , WS , path , [ ":" , INTEGER ] ;
+(* Cited line is >= 1. Line-less @ path is allowed on declarations only. *)
+src            = WS , "@" , WS , path , [ ":" , NONZERO_INTEGER ] ;
+cited_src      = WS , "@" , WS , path , ":" , NONZERO_INTEGER ;
 
 path           = quoted_string | path_bareword ;
-path_bareword  = path_char , { path_char } ;              (* no whitespace, no ':' followed by non-digit *)
+path_bareword  = path_char , { path_char } ;
 
-bitrange       = "[" , INTEGER , ":" , INTEGER , "]" ;    (* [msb:lsb], msb >= lsb *)
+bitrange       = "[" , INTEGER , ":" , INTEGER , "]" ;
 
 name_list      = dotted_name , { "," , dotted_name } ;
 
@@ -311,10 +368,14 @@ dotted_name    = identifier , { "." , identifier } ;
 
 identifier     = ( LETTER | "_" ) , { LETTER | DIGIT | "_" | "$" } ;
 
+(* Object ids (claim, evidence, bind endpoints) are opaque barewords: `c1`, `e-wave`, `ot-hops-h-div`, `_87_`.
+   No whitespace, no '"'. They are never quoted. *)
+ref_id         = bare_char , { bare_char } ;
+
 UPPER_IDENT    = UPPER_LETTER , { UPPER_LETTER | DIGIT | "_" } ;
 
 atom           = quoted_string | bareword ;
-bareword       = bare_char , { bare_char } ;              (* any run without whitespace or '"' *)
+bareword       = bare_char , { bare_char } ;
 
 quoted_string  = '"' , { string_char | escape } , '"' ;
 escape         = "\\" , ( '"' | "\\" | "n" | "t" ) ;
@@ -325,7 +386,10 @@ FLOAT          = DIGIT , { DIGIT } , [ "." , DIGIT , { DIGIT } ] ;
 
 INTEGER        = DIGIT , { DIGIT } ;
 
-FIELD_INDENT   = "  " ;                                   (* exactly two spaces *)
+NONZERO_DIGIT   = "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+NONZERO_INTEGER = NONZERO_DIGIT , { DIGIT } ;
+
+FIELD_INDENT   = "  " ;
 
 COMMENT        = "#" , { any_char_except_newline } , NL ;
 
@@ -335,6 +399,10 @@ WS             = " " , { " " } ;
 
 NL             = ? newline ? ;
 EOF            = ? end of input ? ;
+bare_char      = ? any character except space, tab, newline, '"' ? ;
+path_char      = ? any character except space, tab, newline, '"' ? ;
+string_char    = ? any character except '"', '\\', newline ? ;
+any_char_except_newline = ? any character except newline ? ;
 LETTER         = ? ASCII letter ? ;
 UPPER_LETTER   = ? ASCII uppercase letter ? ;
 DIGIT          = ? ASCII digit 0-9 ? ;

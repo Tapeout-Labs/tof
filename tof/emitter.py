@@ -1,10 +1,3 @@
-"""Emitter: typed snapshots + findings -> canonical .tapeout text.
-
-The emitter is the inverse of the parser. `parse_tapeout(emit_*(x))` recovers the same facts,
-and re-emitting is byte-stable (canonical form). Ordering is deterministic (by offset, then
-name) so two runs on the same design produce identical output and clean git diffs.
-"""
-
 from __future__ import annotations
 
 from tof.models import (
@@ -14,13 +7,14 @@ from tof.models import (
     BindTrust,
     BusInterface,
     ClockDomain,
+    Cluster,
     ConnectionStyle,
+    Event,
+    FailSnapshot,
     FieldAccess,
     FileRef,
     FileSet,
     Finding,
-    FindingSeverity,
-    FindingStatus,
     IpSnapshot,
     Mode,
     Port,
@@ -32,30 +26,10 @@ from tof.models import (
     RegisterBlock,
     SocSnapshot,
     TapeoutDocument,
+    Ticket,
     TypedExtension,
+    WaveSample,
 )
-
-_ACCESS_TOKEN = {
-    AccessType.RW1C: "rw1c",
-    AccessType.RW1S: "rw1s",
-    AccessType.RW0C: "rw0c",
-    AccessType.RW: "rw",
-    AccessType.RO: "r",
-    AccessType.WO: "w",
-    AccessType.NA: "na",
-}
-
-_STATUS_TOKEN = {
-    FindingStatus.CONFIRMED: "confirmed",
-    FindingStatus.PROPOSED: "proposed",
-    FindingStatus.UNKNOWN: "unknown",
-}
-
-_SEVERITY_TOKEN = {
-    FindingSeverity.BLOCKING: "blocking",
-    FindingSeverity.WARNING: "warning",
-    FindingSeverity.INFO: "info",
-}
 
 
 def _escape(value: str) -> str:
@@ -63,30 +37,18 @@ def _escape(value: str) -> str:
 
 
 def _quote(value: str) -> str:
-    """Quote an atom that would not survive as one unquoted tokenizer token.
-
-    IEEE busType names contain hyphens (`AXI4-Lite`). The parser `_unquote`s protocol
-    and name slots, so canonical emit quotes those. Dotted names (`axi_if.slave`) and
-    comma lists stay bare — they are already one token and match the grammar.
-    """
     if value == "" or any(c in value for c in ' \t"@-'):
         return f'"{_escape(value)}"'
     return value
 
 
 def _quote_path(value: str) -> str:
-    """Quote a source path only when whitespace, quotes, or @ would split the token.
-
-    `@ path:line` is one tokenizer token. Quoting a hyphenated path would emit
-    `@ "dma-upgrade.sv":1` (three tokens) and the parser would see a stray `@`.
-    """
     if value == "" or any(c in value for c in ' \t"@'):
         return f'"{_escape(value)}"'
     return value
 
 
 def _quote_always(value: str) -> str:
-    """Always emit a double-quoted string."""
     return f'"{_escape(value)}"'
 
 
@@ -101,7 +63,6 @@ def _src(prov: Provenance | None) -> str:
 
 
 def _emit_scalar(value: float | str) -> str:
-    """Emit a param/define value so its TYPE survives the round-trip."""
     if isinstance(value, bool):
         return str(int(value))
     if isinstance(value, int):
@@ -112,7 +73,6 @@ def _emit_scalar(value: float | str) -> str:
 
 
 def _hex(value: int, width_bits: int = 32) -> str:
-    """Fixed-width hex for register/reset words. Negative values are two's-complement masked."""
     nibbles = max(1, (width_bits + 3) // 4)
     if value < 0:
         value &= (1 << (nibbles * 4)) - 1
@@ -123,8 +83,24 @@ def _bitrange(lsb: int, width: int) -> str:
     return f"[{lsb + width - 1}:{lsb}]"
 
 
+def _blank_after(lines: list[str], chunk: list[str]) -> None:
+    if chunk:
+        lines.extend(chunk)
+        lines.append("")
+
+
+def _emit_registers(registers: list[Register]) -> list[str]:
+    lines: list[str] = []
+    for reg in sorted(registers, key=lambda r: (r.offset, r.name)):
+        lines.append(_emit_register(reg))
+        for field in sorted(reg.fields, key=lambda f: f.lsb):
+            lines.append(_emit_field(field))
+            for enum in field.enumerations:
+                lines.append(_emit_enum(enum))
+    return lines
+
+
 def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
-    """Serialize an IpSnapshot to canonical .tapeout text."""
     lines: list[str] = [f"tapeout {TOF_VERSION}"]
     header = f"ip {_quote(snapshot.name)}"
     if snapshot.version:
@@ -142,29 +118,15 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
         )
         lines.append("")
 
-    for bus in snapshot.bus_interfaces:
-        lines.append(_emit_bus_interface(bus))
-    if snapshot.bus_interfaces:
-        lines.append("")
-
-    for port in snapshot.ports:
-        lines.append(_emit_port(port))
-    if snapshot.ports:
-        lines.append("")
-
-    for reg in sorted(snapshot.registers, key=lambda r: (r.offset, r.name)):
-        lines.append(_emit_register(reg))
-        for field in sorted(reg.fields, key=lambda f: f.lsb):
-            lines.append(_emit_field(field))
-            for enum in field.enumerations:
-                lines.append(_emit_enum(enum))
-    if snapshot.registers:
-        lines.append("")
+    _blank_after(lines, [_emit_bus_interface(bus) for bus in snapshot.bus_interfaces])
+    _blank_after(lines, [_emit_port(port) for port in snapshot.ports])
+    _blank_after(lines, _emit_registers(snapshot.registers))
 
     ext_lines = _emit_extended_facts(snapshot)
     if ext_lines:
         lines.extend(ext_lines)
 
+    irq_lines: list[str] = []
     for irq in snapshot.interrupts:
         line = f"interrupt {_quote(irq.name)}"
         if irq.width != 1:
@@ -173,31 +135,27 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
             line += f" dest {_quote(irq.destination)}"
         if irq.cpu_irq is not None:
             line += f" irq {irq.cpu_irq}"
-        line += _src(irq.source)
-        lines.append(line)
-    if snapshot.interrupts:
-        lines.append("")
+        irq_lines.append(line + _src(irq.source))
+    _blank_after(lines, irq_lines)
 
-    for clock in snapshot.clocks:
-        lines.append(f"clock {_quote(clock.name)}{_src(clock.source)}")
-    for reset in snapshot.resets:
-        lines.append(f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}")
-    if snapshot.clocks or snapshot.resets:
-        lines.append("")
+    clk_rst: list[str] = [f"clock {_quote(clock.name)}{_src(clock.source)}" for clock in snapshot.clocks]
+    clk_rst.extend(
+        f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}"
+        for reset in snapshot.resets
+    )
+    _blank_after(lines, clk_rst)
 
     for param in snapshot.parameters:
         line = f"param {_quote(param.name)}"
         if param.value is not None:
             line += f" value {_emit_scalar(param.value)}"
-        line += _src(param.source)
-        lines.append(line)
+        lines.append(line + _src(param.source))
 
     for inst in snapshot.instances:
         line = f"instance {_quote(inst.instance_name)} of {_quote(inst.module_name)}"
         for key, val in inst.parameter_overrides.items():
             line += f" override {_quote(key)} {_emit_scalar(val)}"
-        line += _src(inst.source)
-        lines.append(line)
+        lines.append(line + _src(inst.source))
 
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -217,23 +175,21 @@ def _emit_port(port: Port) -> str:
         line += f" interface {_quote(iface)}"
     if port.width_unresolved:
         line += " unresolved"
-    line += _src(port.source)
-    return line
+    return line + _src(port.source)
 
 
 def _emit_field(field) -> str:
     fline = f"  field {_quote(field.name)} {_bitrange(field.lsb, field.width)}"
     if field.reset is not None:
         fline += f" reset {_hex(field.reset, field.width)}"
-    fline += f" sw {_ACCESS_TOKEN[field.sw_access]}"
+    fline += f" sw {field.sw_access.value}"
     if field.hw_access != AccessType.NA:
-        fline += f" hw {_ACCESS_TOKEN[field.hw_access]}"
+        fline += f" hw {field.hw_access.value}"
     if field.alias_of:
         fline += f" alias_of {_quote(field.alias_of)}"
     if field.broadcast_to:
         fline += f" broadcast_to {_quote(field.broadcast_to)}"
-    fline += _src(field.source)
-    return fline
+    return fline + _src(field.source)
 
 
 def _emit_enum(enum) -> str:
@@ -260,8 +216,7 @@ def _emit_register(reg: Register) -> str:
         line += f" block {_quote(reg.block_path)}"
     if reg.owner:
         line += f" owner {_quote(reg.owner)}"
-    line += _src(reg.source)
-    return line
+    return line + _src(reg.source)
 
 
 def _emit_bus_interface(bus: BusInterface) -> str:
@@ -270,8 +225,7 @@ def _emit_bus_interface(bus: BusInterface) -> str:
         line += f" base {_hex(bus.base)}"
     if bus.size is not None:
         line += f" size {_hex(bus.size)}"
-    line += _src(bus.source)
-    return line
+    return line + _src(bus.source)
 
 
 def _emit_protocol(proto: Protocol) -> str:
@@ -286,8 +240,7 @@ def _emit_signal(sig: ProtocolSignal) -> str:
         line += f" width {sig.width}"
     if sig.presence is not None:
         line += f" {sig.presence.value}"
-    line += _src(sig.source)
-    return line
+    return line + _src(sig.source)
 
 
 def _emit_block(block: RegisterBlock) -> str:
@@ -300,24 +253,21 @@ def _emit_block(block: RegisterBlock) -> str:
         line += f" width {block.width}"
     if block.region:
         line += f" region {_quote(block.region)}"
-    line += _src(block.source)
-    return line
+    return line + _src(block.source)
 
 
 def _emit_mode(mode: Mode) -> str:
     line = f"mode {_quote(mode.name)}"
     if mode.when_field is not None and mode.when_value is not None:
         line += f" when field:{mode.when_field} = {_hex(mode.when_value)}"
-    line += _src(mode.source)
-    return line
+    return line + _src(mode.source)
 
 
 def _emit_field_access(access: FieldAccess) -> str:
-    line = f"access field:{access.field} sw {_ACCESS_TOKEN[access.sw]}"
+    line = f"access field:{access.field} sw {access.sw.value}"
     if access.mode:
         line += f" mode {_quote(access.mode)}"
-    line += _src(access.source)
-    return line
+    return line + _src(access.source)
 
 
 def _emit_fileset(fileset: FileSet) -> str:
@@ -326,8 +276,7 @@ def _emit_fileset(fileset: FileSet) -> str:
         line += f" view {_quote(fileset.view)}"
     if fileset.language:
         line += f" language {_quote(fileset.language)}"
-    line += _src(fileset.source)
-    return line
+    return line + _src(fileset.source)
 
 
 def _emit_file(ref: FileRef) -> str:
@@ -338,8 +287,7 @@ def _emit_clockdom(domain: ClockDomain) -> str:
     line = f"clockdom {_quote(domain.name)} signals {_quote(_join_list(domain.signals))}"
     if domain.module:
         line += f" module {_quote(domain.module)}"
-    line += _src(domain.source)
-    return line
+    return line + _src(domain.source)
 
 
 def _emit_timing(timing: PortTiming) -> str:
@@ -348,8 +296,7 @@ def _emit_timing(timing: PortTiming) -> str:
         line += f" edge {timing.edge.value}"
     if timing.kind is not None:
         line += f" kind {timing.kind.value}"
-    line += _src(timing.source)
-    return line
+    return line + _src(timing.source)
 
 
 def _emit_ext(ext: TypedExtension) -> str:
@@ -360,118 +307,75 @@ def _emit_ext(ext: TypedExtension) -> str:
 
 
 def _emit_extended_facts(snapshot: IpSnapshot | SocSnapshot) -> list[str]:
-    """Emit protocol/block/mode/fileset/clock/timing/ext facts in a stable order."""
     lines: list[str] = []
-
-    proto_lines = [_emit_protocol(p) for p in sorted(snapshot.protocols, key=lambda p: p.name)]
-    proto_lines.extend(
-        _emit_signal(s) for s in sorted(snapshot.protocol_signals, key=lambda s: (s.protocol, s.name))
+    _blank_after(
+        lines,
+        [_emit_protocol(p) for p in sorted(snapshot.protocols, key=lambda p: p.name)]
+        + [_emit_signal(s) for s in sorted(snapshot.protocol_signals, key=lambda s: (s.protocol, s.name))],
     )
-    if proto_lines:
-        lines.extend(proto_lines)
-        lines.append("")
-
-    block_lines = [
-        _emit_block(b)
-        for b in sorted(snapshot.blocks, key=lambda b: (b.base is None, b.base or 0, b.name))
-    ]
-    if block_lines:
-        lines.extend(block_lines)
-        lines.append("")
-
-    mode_lines = [_emit_mode(m) for m in sorted(snapshot.modes, key=lambda m: m.name)]
-    mode_lines.extend(
-        _emit_field_access(a)
-        for a in sorted(snapshot.field_accesses, key=lambda a: (a.field, a.mode or ""))
+    _blank_after(
+        lines,
+        [
+            _emit_block(b)
+            for b in sorted(snapshot.blocks, key=lambda b: (b.base is None, b.base or 0, b.name))
+        ],
     )
-    if mode_lines:
-        lines.extend(mode_lines)
-        lines.append("")
-
-    file_lines = [_emit_fileset(fs) for fs in sorted(snapshot.filesets, key=lambda fs: fs.name)]
-    file_lines.extend(
-        _emit_file(f) for f in sorted(snapshot.files, key=lambda f: (f.fileset, f.path))
+    _blank_after(
+        lines,
+        [_emit_mode(m) for m in sorted(snapshot.modes, key=lambda m: m.name)]
+        + [
+            _emit_field_access(a)
+            for a in sorted(snapshot.field_accesses, key=lambda a: (a.field, a.mode or ""))
+        ],
     )
-    if file_lines:
-        lines.extend(file_lines)
-        lines.append("")
-
-    clock_lines = [_emit_clockdom(c) for c in sorted(snapshot.clock_domains, key=lambda c: c.name)]
-    if clock_lines:
-        lines.extend(clock_lines)
-        lines.append("")
-
-    timing_lines = [
-        _emit_timing(t) for t in sorted(snapshot.timings, key=lambda t: (t.port, t.clock, t.delay))
-    ]
-    if timing_lines:
-        lines.extend(timing_lines)
-        lines.append("")
-
-    ext_lines = [
-        _emit_ext(e) for e in sorted(snapshot.extensions, key=lambda e: (e.vendor, e.key))
-    ]
-    if ext_lines:
-        lines.extend(ext_lines)
-        lines.append("")
-
+    _blank_after(
+        lines,
+        [_emit_fileset(fs) for fs in sorted(snapshot.filesets, key=lambda fs: fs.name)]
+        + [_emit_file(f) for f in sorted(snapshot.files, key=lambda f: (f.fileset, f.path))],
+    )
+    _blank_after(lines, [_emit_clockdom(c) for c in sorted(snapshot.clock_domains, key=lambda c: c.name)])
+    _blank_after(
+        lines,
+        [_emit_timing(t) for t in sorted(snapshot.timings, key=lambda t: (t.port, t.clock, t.delay))],
+    )
+    _blank_after(
+        lines,
+        [_emit_ext(e) for e in sorted(snapshot.extensions, key=lambda e: (e.vendor, e.key))],
+    )
     return lines
 
 
 def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
-    """Serialize a SocSnapshot to canonical .tapeout text."""
     lines: list[str] = [f"tapeout {TOF_VERSION}"]
     lines.append(f"soc {_quote(name)}" if name else "soc")
     lines.append("")
 
-    for port in snapshot.wrapper_ports:
-        lines.append(_emit_port(port))
+    port_lines = [_emit_port(port) for port in snapshot.wrapper_ports]
+    port_lines.extend(
+        f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}"
+        for reset in snapshot.wrapper_resets
+    )
+    _blank_after(lines, port_lines)
 
-    for reset in snapshot.wrapper_resets:
-        lines.append(f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}")
-    if snapshot.wrapper_ports or snapshot.wrapper_resets:
-        lines.append("")
-
+    inst_lines: list[str] = []
     for inst in snapshot.instantiations:
         line = f"instance {_quote(inst.instance_name)} of {_quote(inst.module_name)}"
         if inst.connection_style != ConnectionStyle.NAMED:
             line += f" style {inst.connection_style.value}"
-        line += _src(inst.source)
-        lines.append(line)
+        inst_lines.append(line + _src(inst.source))
         for conn in inst.connections:
             if conn.port_name and conn.net_expr:
-                lines.append(
+                inst_lines.append(
                     f"connection {_quote(inst.instance_name)}.{conn.port_name} -> {_quote(conn.net_expr)}"
                 )
-    if snapshot.instantiations:
-        lines.append("")
-
-    for reg in sorted(snapshot.registers, key=lambda r: (r.offset, r.name)):
-        lines.append(_emit_register(reg))
-        for field in sorted(reg.fields, key=lambda f: f.lsb):
-            lines.append(_emit_field(field))
-            for enum in field.enumerations:
-                lines.append(_emit_enum(enum))
-    if snapshot.registers:
-        lines.append("")
+    _blank_after(lines, inst_lines)
+    _blank_after(lines, _emit_registers(snapshot.registers))
 
     ext_lines = _emit_extended_facts(snapshot)
     if ext_lines:
         lines.extend(ext_lines)
 
-    for define in snapshot.firmware_defines:
-        val_tok = _hex(define.value) if isinstance(define.value, int) else _quote_always(str(define.value))
-        lines.append(f"define {_quote(define.name)} value {val_tok}{_src(define.source)}")
-
-    for mapping in snapshot.interrupt_map:
-        lines.append(f"irqmap {_quote(mapping.signal)} irq {mapping.cpu_irq}{_src(mapping.source)}")
-
-    for region in snapshot.address_regions:
-        line = f"region {_quote(region.name)} base {_hex(region.base)} size {_hex(region.size)}"
-        if region.owner:
-            line += f" owner {_quote(region.owner)}"
-        line += _src(region.source)
-        lines.append(line)
+    lines.extend(emit_soc_integration_facts(snapshot))
 
     for assertion in snapshot.assertions:
         line = f"assertion {_quote(assertion.name)}"
@@ -479,8 +383,7 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
             line += f" signals {_quote(_join_list(assertion.referenced_signals))}"
         if assertion.expected_values:
             line += f" expects {_quote(_join_pairs(assertion.expected_values))}"
-        line += _src(assertion.source)
-        lines.append(line)
+        lines.append(line + _src(assertion.source))
 
     for item in snapshot.verification_plan_items:
         line = f"vplan {_quote(item.item_id)} {_quote(item.description)}"
@@ -488,8 +391,7 @@ def emit_soc(snapshot: SocSnapshot, name: str | None = None) -> str:
             line += f" signals {_quote(_join_list(item.referenced_signals))}"
         if item.referenced_registers:
             line += f" registers {_quote(_join_list(item.referenced_registers))}"
-        line += _src(item.source)
-        lines.append(line)
+        lines.append(line + _src(item.source))
 
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -519,14 +421,12 @@ def emit_bind(bind: Bind) -> str:
         line += f" confidence {bind.confidence:g}"
     if bind.trust == BindTrust.PROPOSED:
         line += " proposed"
-    line += _src(bind.provenance)
-    return line
+    return line + _src(bind.provenance)
 
 
 def emit_finding(finding: Finding) -> str:
     line = (
-        f"finding {finding.rule_id} {_STATUS_TOKEN[finding.status]} "
-        f"{_SEVERITY_TOKEN[finding.severity]} {_quote_always(finding.title)}"
+        f"finding {finding.rule_id} {finding.severity.value} {_quote_always(finding.title)}"
     )
     if finding.before is not None:
         line += f" before {_quote(str(finding.before))}"
@@ -568,8 +468,7 @@ def emit_soc_integration_facts(soc: SocSnapshot) -> list[str]:
         line = f"region {_quote(region.name)} base {_hex(region.base)} size {_hex(region.size)}"
         if region.owner:
             line += f" owner {_quote(region.owner)}"
-        line += _src(region.source)
-        lines.append(line)
+        lines.append(line + _src(region.source))
     return lines
 
 
@@ -580,7 +479,6 @@ def emit_review(
     top: str | None = None,
     soc: SocSnapshot | None = None,
 ) -> str:
-    """Emit a full review as a .tapeout contract: candidate IP facts + SoC integration facts + findings."""
     base = emit_ip(candidate, top=top)
     sections: list[str] = []
     if soc is not None:
@@ -594,12 +492,108 @@ def emit_review(
     return base.rstrip("\n") + "\n\n" + "\n\n".join(sections) + "\n"
 
 
+def emit_fail(snapshot: FailSnapshot) -> str:
+    lines: list[str] = [f"tapeout {TOF_VERSION}"]
+    header = f"fail {_quote(snapshot.test)}"
+    if snapshot.seed is not None:
+        header += f" seed {_quote(snapshot.seed)}"
+    if snapshot.stage is not None:
+        header += f" stage {snapshot.stage}"
+    if snapshot.tool is not None:
+        header += f" tool {_quote(snapshot.tool)}"
+    lines.append(header)
+    lines.append("")
+
+    for event in snapshot.events:
+        lines.append(_emit_event(event))
+    for wave in snapshot.waves:
+        lines.append(_emit_wave(wave))
+    for fileset in snapshot.filesets:
+        lines.append(_emit_fileset(fileset))
+    for ref in snapshot.files:
+        lines.append(_emit_file(ref))
+    if snapshot.tickets or snapshot.clusters:
+        if snapshot.events or snapshot.waves or snapshot.filesets or snapshot.files:
+            lines.append("")
+        for ticket in snapshot.tickets:
+            lines.append(_emit_ticket(ticket))
+        for cluster in snapshot.clusters:
+            lines.append(_emit_cluster(cluster))
+
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+def _emit_event(event: Event) -> str:
+    line = f"event {event.severity}"
+    if event.time is not None:
+        line += f" time {event.time}"
+    if event.component:
+        line += f" component {_quote(event.component)}"
+    if event.tag:
+        line += f" tag {_quote(event.tag)}"
+    if event.expected is not None:
+        line += f" expected {_quote(event.expected)}"
+    if event.actual is not None:
+        line += f" actual {_quote(event.actual)}"
+    if event.message is not None:
+        line += f" message {_quote(event.message)}"
+    return line + _src(event.source)
+
+
+def _emit_wave(wave: WaveSample) -> str:
+    return f"wave {_quote(wave.signal)} time {wave.time} value {_quote(wave.value)}{_src(wave.source)}"
+
+
+def _emit_ticket(ticket: Ticket) -> str:
+    line = f"ticket blame {ticket.blame}"
+    if ticket.confidence is not None:
+        line += f" confidence {ticket.confidence:g}"
+    if ticket.owner:
+        line += f" owner {ticket.owner}"
+    if ticket.cluster:
+        line += f" cluster {_quote(ticket.cluster)}"
+    if ticket.summary:
+        line += f" summary {_quote_always(ticket.summary)}"
+    return line + _src(ticket.source)
+
+
+def _emit_cluster(cluster: Cluster) -> str:
+    line = f"cluster {_quote(cluster.id)}"
+    if cluster.count is not None:
+        line += f" count {cluster.count}"
+    if cluster.signature is not None:
+        line += f" signature {_quote(cluster.signature)}"
+    return line + _src(cluster.source)
+
+
+def _emit_claim(claim) -> str:
+    if claim.validity in {"supported", "refuted"} and not claim.evidence_ids:
+        raise ValueError("cannot emit validity supported/refuted without evidence")
+    line = (
+        f"claim {claim.claim_id} subject {_quote(claim.subject)} predicate {_quote(claim.predicate)} "
+        f"value {_quote(claim.value)} validity {claim.validity}"
+    )
+    if claim.ownership:
+        line += f" ownership {_quote(claim.ownership)}"
+    for eid in claim.evidence_ids:
+        line += f" evidence {eid}"
+    return line + _src(claim.source)
+
+
+def _emit_evidence(ev) -> str:
+    line = f"evidence {ev.evidence_id} provenance {ev.provenance} cite {ev.cite}"
+    if ev.note:
+        line += f" note {_quote_always(ev.note)}"
+    return line
+
+
 def emit_document(doc: TapeoutDocument) -> str:
-    """Emit a full TapeoutDocument (subject + binds + findings) to canonical text."""
     if doc.subject_kind == "ip" and doc.ip is not None:
         base = emit_ip(doc.ip, top=doc.top)
     elif doc.subject_kind == "soc" and doc.soc is not None:
         base = emit_soc(doc.soc, name=doc.subject_name)
+    elif doc.subject_kind == "fail" and doc.fail is not None:
+        base = emit_fail(doc.fail)
     else:
         base = f"tapeout {TOF_VERSION}\n{doc.subject_kind}\n"
 
@@ -612,6 +606,12 @@ def emit_document(doc: TapeoutDocument) -> str:
     if doc.binds:
         extra.append("")
         extra.extend(emit_bind(b) for b in doc.binds)
+    if doc.claims:
+        extra.append("")
+        extra.extend(_emit_claim(c) for c in doc.claims)
+    if doc.evidence:
+        extra.append("")
+        extra.extend(_emit_evidence(e) for e in doc.evidence)
     if doc.findings:
         extra.append("")
         extra.extend(emit_finding(f) for f in doc.findings)
@@ -623,6 +623,7 @@ def emit_document(doc: TapeoutDocument) -> str:
 __all__ = [
     "emit_bind",
     "emit_document",
+    "emit_fail",
     "emit_finding",
     "emit_ip",
     "emit_review",

@@ -1,35 +1,35 @@
-"""Typed models for the Tapeout Object Format (.tapeout).
-
-All models are self-contained — no external dependencies beyond pydantic.
-"""
-
 import hashlib
+import re
 from enum import Enum
 
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, field_validator, model_validator
 
-# ---------------------------------------------------------------------------
-# Provenance
-# ---------------------------------------------------------------------------
+# Object ids are barewords: any run without whitespace or '"'. They are never quoted on emit.
+_REF_ID_RE = re.compile(r'^[^\s"]+$')
+
+
+def require_ref_id(value: str) -> str:
+    if not _REF_ID_RE.match(value) or value == "@":
+        raise ValueError(f"id must be a bareword without whitespace or '\"', got {value!r}")
+    return value
 
 
 class Provenance(BaseModel):
-    """Tracks the exact source of an extracted fact."""
-
     artifact: str
     line: int | None = None
-    revision: str | None = None
     extractor: str
+
+    @field_validator("line")
+    @classmethod
+    def line_nonzero(cls, value: int | None) -> int | None:
+        if value is not None and value < 1:
+            raise ValueError("provenance line must be >= 1 when present")
+        return value
 
     def __str__(self) -> str:
         if self.line is not None:
             return f"{self.artifact}:{self.line}"
         return self.artifact
-
-
-# ---------------------------------------------------------------------------
-# Enums
-# ---------------------------------------------------------------------------
 
 
 class PortDirection(str, Enum):
@@ -60,12 +60,6 @@ class ConnectionStyle(str, Enum):
     EMPTY = "empty"
 
 
-class FindingStatus(str, Enum):
-    CONFIRMED = "CONFIRMED"
-    PROPOSED = "PROPOSED"
-    UNKNOWN = "UNKNOWN"
-
-
 class FindingSeverity(str, Enum):
     BLOCKING = "blocking"
     WARNING = "warning"
@@ -73,15 +67,11 @@ class FindingSeverity(str, Enum):
 
 
 class BindTrust(str, Enum):
-    """Trust tier of a bind statement."""
-
     CONFIRMED = "confirmed"
     PROPOSED = "proposed"
 
 
 class NodeKind(str, Enum):
-    """Artifact kinds addressable in bind statements."""
-
     REGISTER = "register"
     FIELD = "field"
     PORT = "port"
@@ -101,11 +91,18 @@ class NodeKind(str, Enum):
     FILESET = "fileset"
     BLOCK = "block"
     FILE = "file"
+    CLAIM = "claim"
+    EVIDENCE = "evidence"
+    ATTEMPT = "attempt"
+    EVENT = "event"
+    WAVE = "wave"
+    TICKET = "ticket"
+    CLUSTER = "cluster"
+    FOCUS = "focus"
+    OBJECT = "object"
 
 
 class EnumUsage(str, Enum):
-    """Which access direction an enumeration value applies to."""
-
     READ = "read"
     WRITE = "write"
     READ_WRITE = "read_write"
@@ -126,14 +123,7 @@ class TimingKind(str, Enum):
     MAX = "max"
 
 
-# ---------------------------------------------------------------------------
-# Hardware artifact models
-# ---------------------------------------------------------------------------
-
-
 class Port(BaseModel):
-    """A module port with direction and width."""
-
     name: str
     direction: PortDirection
     width: int = 1
@@ -154,8 +144,6 @@ class Port(BaseModel):
 
 
 class Enumeration(BaseModel):
-    """A named value within a register field (state machine state, mode selector, etc)."""
-
     name: str
     value: int
     description: str | None = None
@@ -164,8 +152,6 @@ class Enumeration(BaseModel):
 
 
 class Field(BaseModel):
-    """A register field with bit range and access properties."""
-
     name: str
     lsb: int
     width: int
@@ -183,8 +169,6 @@ class Field(BaseModel):
 
 
 class Register(BaseModel):
-    """A memory-mapped register containing fields."""
-
     name: str
     offset: int
     width: int = 32
@@ -209,7 +193,6 @@ class Register(BaseModel):
 
     @property
     def reset_word(self) -> int:
-        """The full register reset value: every field's reset OR-ed at its bit position."""
         word = 0
         for f in self.fields:
             if f.reset is not None:
@@ -218,8 +201,6 @@ class Register(BaseModel):
 
 
 class Clock(BaseModel):
-    """A clock signal."""
-
     name: str
     source: Provenance
 
@@ -228,8 +209,6 @@ class Clock(BaseModel):
 
 
 class Reset(BaseModel):
-    """A reset signal with polarity."""
-
     name: str
     polarity: ResetPolarity
     source: Provenance
@@ -244,13 +223,10 @@ class Reset(BaseModel):
 
 
 class Interrupt(BaseModel):
-    """An interrupt signal with optional routing destination."""
-
     name: str
     width: int = 1
     destination: str | None = None
     cpu_irq: int | None = None
-    identity_evidence: str = "name_token"
     source: Provenance
 
     def __hash__(self) -> int:
@@ -263,8 +239,6 @@ class Interrupt(BaseModel):
 
 
 class Parameter(BaseModel):
-    """A module parameter with its default value."""
-
     name: str
     value: str | int | float | None = None
     source: Provenance
@@ -279,15 +253,11 @@ class Parameter(BaseModel):
 
 
 class PortConnection(BaseModel):
-    """A named port connection in a module instantiation."""
-
     port_name: str | None = None
     net_expr: str | None = None
 
 
 class ModuleInstantiation(BaseModel):
-    """A module instantiation found in a wrapper/SoC file."""
-
     module_name: str
     instance_name: str
     connections: list[PortConnection] = []
@@ -296,8 +266,6 @@ class ModuleInstantiation(BaseModel):
 
 
 class IpInstance(BaseModel):
-    """A sub-module instantiation found inside an IP module."""
-
     module_name: str
     instance_name: str
     parameter_overrides: dict[str, str] = {}
@@ -305,8 +273,6 @@ class IpInstance(BaseModel):
 
 
 class AddressRegion(BaseModel):
-    """An address region allocated to an IP or peripheral."""
-
     name: str
     base: int
     size: int
@@ -325,8 +291,6 @@ class BusDirection(str, Enum):
 
 
 class BusInterface(BaseModel):
-    """A named bus interface grouping related ports under a protocol."""
-
     name: str
     protocol: str
     direction: BusDirection
@@ -336,22 +300,16 @@ class BusInterface(BaseModel):
 
 
 class Protocol(BaseModel):
-    """A named bus protocol whose signals may be listed separately."""
-
     name: str
     source: Provenance
 
 
 class ProtocolSignalOn(BaseModel):
-    """Direction of a protocol signal for one bus role (master/slave/system)."""
-
     bus_direction: BusDirection
     direction: PortDirection
 
 
 class ProtocolSignal(BaseModel):
-    """A logical protocol signal and its per-role direction/presence."""
-
     name: str
     protocol: str
     on: list[ProtocolSignalOn] = []
@@ -361,8 +319,6 @@ class ProtocolSignal(BaseModel):
 
 
 class RegisterBlock(BaseModel):
-    """A named address window. Nesting is a dotted name, not XML."""
-
     name: str
     base: int | None = None
     size: int | None = None
@@ -372,8 +328,6 @@ class RegisterBlock(BaseModel):
 
 
 class FileSet(BaseModel):
-    """A named group of source files for one view (rtl, synthesis, dv)."""
-
     name: str
     view: str | None = None
     language: str | None = None
@@ -381,16 +335,12 @@ class FileSet(BaseModel):
 
 
 class FileRef(BaseModel):
-    """A file belonging to a fileset."""
-
     path: str
     fileset: str
     source: Provenance
 
 
 class ClockDomain(BaseModel):
-    """Signals that share a clock. The name is the clock."""
-
     name: str
     signals: list[str]
     module: str | None = None
@@ -398,8 +348,6 @@ class ClockDomain(BaseModel):
 
 
 class PortTiming(BaseModel):
-    """Port delay as a percent of the named clock's cycle (0-100). Not SDC."""
-
     port: str
     clock: str
     delay: int
@@ -416,8 +364,6 @@ class PortTiming(BaseModel):
 
 
 class Mode(BaseModel):
-    """A named operating mode. Optional when is a resolved field equality, not XPath."""
-
     name: str
     when_field: str | None = None
     when_value: int | None = None
@@ -425,8 +371,6 @@ class Mode(BaseModel):
 
 
 class FieldAccess(BaseModel):
-    """Software access for a field, optionally under a named mode."""
-
     field: str
     sw: AccessType
     mode: str | None = None
@@ -434,30 +378,19 @@ class FieldAccess(BaseModel):
 
 
 class TypedExtension(BaseModel):
-    """A typed vendor key/value. Never nested XML."""
-
     vendor: str
     key: str
     value: str | int | float
     source: Provenance
 
 
-# ---------------------------------------------------------------------------
-# SoC integration models
-# ---------------------------------------------------------------------------
-
-
 class FirmwareDefine(BaseModel):
-    """A #define from a firmware header."""
-
     name: str
     value: int | str
     source: Provenance
 
 
 class AssertionRef(BaseModel):
-    """A reference to an assertion or property in DV collateral."""
-
     name: str
     referenced_signals: list[str] = []
     expected_values: dict[str, int | str] = {}
@@ -465,16 +398,12 @@ class AssertionRef(BaseModel):
 
 
 class InterruptMapping(BaseModel):
-    """An interrupt routing entry."""
-
     signal: str
     cpu_irq: int
     source: Provenance
 
 
 class VerificationPlanItem(BaseModel):
-    """A structured entry from a verification plan CSV."""
-
     item_id: str
     description: str
     referenced_signals: list[str] = []
@@ -482,14 +411,7 @@ class VerificationPlanItem(BaseModel):
     source: Provenance
 
 
-# ---------------------------------------------------------------------------
-# Snapshot models
-# ---------------------------------------------------------------------------
-
-
 class IpSnapshot(BaseModel):
-    """Complete typed snapshot of an IP revision."""
-
     name: str
     version: str | None = None
     ports: list[Port] = []
@@ -510,7 +432,6 @@ class IpSnapshot(BaseModel):
     modes: list[Mode] = []
     field_accesses: list[FieldAccess] = []
     extensions: list[TypedExtension] = []
-    sources: list[str] = []
 
     def get_register(self, name: str) -> Register | None:
         for r in self.registers:
@@ -526,8 +447,6 @@ class IpSnapshot(BaseModel):
 
 
 class SocSnapshot(BaseModel):
-    """Snapshot of SoC integration artifacts."""
-
     wrapper_ports: list[Port] = []
     wrapper_resets: list[Reset] = []
     instantiations: list[ModuleInstantiation] = []
@@ -547,20 +466,58 @@ class SocSnapshot(BaseModel):
     modes: list[Mode] = []
     field_accesses: list[FieldAccess] = []
     extensions: list[TypedExtension] = []
-    sources: list[str] = []
 
 
-# ---------------------------------------------------------------------------
-# Finding model
-# ---------------------------------------------------------------------------
+class Event(BaseModel):
+    severity: str
+    time: int | None = None
+    component: str | None = None
+    tag: str | None = None
+    expected: str | None = None
+    actual: str | None = None
+    message: str | None = None
+    source: Provenance
+
+
+class WaveSample(BaseModel):
+    signal: str
+    time: int
+    value: str
+    source: Provenance
+
+
+class Ticket(BaseModel):
+    blame: str
+    confidence: float | None = None
+    owner: str | None = None
+    cluster: str | None = None
+    summary: str | None = None
+    source: Provenance
+
+
+class Cluster(BaseModel):
+    id: str
+    count: int | None = None
+    signature: str | None = None
+    source: Provenance
+
+
+class FailSnapshot(BaseModel):
+    test: str
+    seed: str | None = None
+    stage: str | None = None
+    tool: str | None = None
+    events: list[Event] = []
+    waves: list[WaveSample] = []
+    tickets: list[Ticket] = []
+    clusters: list[Cluster] = []
+    filesets: list[FileSet] = []
+    files: list[FileRef] = []
 
 
 class Finding(BaseModel):
-    """A single finding from the review process."""
-
     rule_id: str
     title: str
-    status: FindingStatus
     severity: FindingSeverity = FindingSeverity.WARNING
     description: str
     before: str | int | None = None
@@ -568,11 +525,9 @@ class Finding(BaseModel):
     sources: list[Provenance] = []
     confidence: float | None = None
     reason_codes: list[str] = []
-    requires_human_review: bool = False
 
     register_ref: str | None = None
     field_ref: str | None = None
-    block_path: str | None = None
     register_offset: int | None = None
     register_offset_after: int | None = None
     port_ref: str | None = None
@@ -581,7 +536,6 @@ class Finding(BaseModel):
 
     @property
     def finding_id(self) -> str:
-        """Stable hash of structural identity."""
         identity = ":".join(
             str(part)
             for part in (
@@ -600,18 +554,12 @@ class Finding(BaseModel):
         return hash(self.rule_id)
 
 
-# ---------------------------------------------------------------------------
-# TOF document models
-# ---------------------------------------------------------------------------
-
 TOF_VERSION = 1
 
 TOF_EXTRACTOR = "tapeout-format@1"
 
 
 class NodeRef(BaseModel):
-    """A typed reference to an artifact: kind:dotted.name."""
-
     kind: NodeKind
     name: str
 
@@ -620,8 +568,6 @@ class NodeRef(BaseModel):
 
 
 class Bind(BaseModel):
-    """An explicit cross-artifact relationship with a trust tier."""
-
     source: NodeRef
     target: NodeRef
     value: int | None = None
@@ -630,9 +576,48 @@ class Bind(BaseModel):
     provenance: Provenance | None = None
 
 
-class TapeoutDocument(BaseModel):
-    """A parsed .tapeout document: header + facts + binds + findings."""
+class ClaimFact(BaseModel):
+    claim_id: str
+    subject: str
+    predicate: str
+    value: str
+    validity: str
+    evidence_ids: list[str] = []
+    ownership: str | None = None
+    source: Provenance | None = None
 
+    @field_validator("claim_id")
+    @classmethod
+    def claim_id_is_bareword(cls, value: str) -> str:
+        return require_ref_id(value)
+
+    @field_validator("evidence_ids")
+    @classmethod
+    def evidence_ids_are_barewords(cls, value: list[str]) -> list[str]:
+        return [require_ref_id(v) for v in value]
+
+    @model_validator(mode="after")
+    def supported_needs_evidence(self) -> "ClaimFact":
+        if self.validity in {"supported", "refuted"} and not self.evidence_ids:
+            raise ValueError("validity supported/refuted requires evidence")
+        return self
+
+
+class EvidenceFact(BaseModel):
+    evidence_id: str
+    provenance: str
+    cite: str
+    note: str = ""
+    wave_signal: str | None = None
+    wave_time: int | None = None
+
+    @field_validator("evidence_id")
+    @classmethod
+    def evidence_id_is_bareword(cls, value: str) -> str:
+        return require_ref_id(value)
+
+
+class TapeoutDocument(BaseModel):
     version: int = TOF_VERSION
     subject_kind: str
     subject_name: str | None = None
@@ -640,5 +625,8 @@ class TapeoutDocument(BaseModel):
     top: str | None = None
     ip: IpSnapshot | None = None
     soc: SocSnapshot | None = None
+    fail: FailSnapshot | None = None
     binds: list[Bind] = []
     findings: list[Finding] = []
+    claims: list[ClaimFact] = []
+    evidence: list[EvidenceFact] = []

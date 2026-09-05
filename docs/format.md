@@ -12,6 +12,23 @@ and machine parsing.
 The format is defined by the EBNF grammar at `tof/grammar.ebnf`. This document provides
 a human-readable specification of the same rules.
 
+## Design Rules
+
+These are deliberate. Do not "optimize" them away.
+
+- One fact per line. The only nesting is `field` under `register` (two-space indent) and
+  `enum` under `field` (four-space indent).
+- Full keywords, never dictionary codes. Tokenizers price `register` and `R` the same;
+  abbreviations only cost readability.
+- Optional attributes are keyword-prefixed, so a statement can omit any of them without
+  positional ambiguity.
+- Hardware values (offsets, resets, masks, bases) are `0x` hex. Counts, indices, and sim
+  times are decimal.
+- Cross-artifact relationships are explicit `bind` statements with a trust tier.
+- Unknown keywords fail the parse. A reader never silently skips a statement.
+- The hand-written recursive-descent parser in `tof/parser.py` is the implementation; the
+  grammar is the contract. Where they disagree, one of them is a bug.
+
 ## Document Structure
 
 Every `.tapeout` file begins with a header:
@@ -21,11 +38,12 @@ tapeout <version>
 <subject>
 ```
 
-Where `<version>` is currently `1` and `<subject>` is either:
+Where `<version>` is currently `1` and `<subject>` is one of:
 - `ip <name> [revision <rev>] [top <module>]`
 - `soc [<name>]`
+- `fail <test.name> [seed <atom>] [stage compile|elab|sim] [tool <atom>]`
 
-After the header, the body contains any number of statements, blank lines, or comments.
+After the header, an `ip` or `soc` body is any number of statements, blank lines, or comments. A `fail` body is only `event`, `wave`, `ticket`, `cluster`, `file`, `fileset`, `finding`, `bind`, `claim`, `evidence`, comments, or blanks — not `register` or other IP/SoC facts.
 
 ## Comments and Blank Lines
 
@@ -40,7 +58,9 @@ Blank lines are ignored. Both may appear anywhere in the body.
 | Hex number | `0x` followed by hex digits | `0x00000010` |
 | Float | Digits with `.` or `e`/`E` | `1.5`, `3e8` |
 | String | Double-quoted, with escapes | `"hello world"`, `"line\n"` |
-| Identifier | Bareword (no whitespace, no `"`) | `clk_i`, `dma_regs.CONTROL` |
+| Identifier | Letter or `_`, then letters, digits, `_`, `$` | `clk_i`, `dma_regs` |
+| Atom | Bareword (no whitespace, no `"`) or quoted string | `axi4_lite`, `"AXI4-Lite"` |
+| Id (`ref_id`) | Bareword; opaque object id, never quoted | `c1`, `e-wave`, `_87_` |
 | Bitrange | `[msb:lsb]` | `[31:0]`, `[7:4]` |
 
 ### Escape Sequences (in quoted strings)
@@ -61,7 +81,13 @@ Any statement may end with a source annotation:
 ```
 
 The path may be a bareword or a quoted string (required if the path contains `:`).
-Multiple `@` annotations may trail a finding statement.
+When a line is present it must be `>= 1`. Line `0` is invalid.
+Line-less `@ path` is allowed on declarations (port, register). Evidence-bearing
+`event` and `finding` sources require `@ path:line` (`event` always carries one).
+If a `ticket` carries `@`, it must be `@ path:line`. Line-less `@ sim.log` on a
+ticket is not a cite and fails. A `file sim.log fileset fail` row is file
+membership, not a log cite.
+Multiple `@` annotations may trail a finding statement. Mixed lined + line-less finding sources fail.
 
 ## Statement Types
 
@@ -209,7 +235,7 @@ signal AWVALID protocol axi4_lite on master output on slave input required
 port awvalid_i input bus axi_s role AWVALID
 ```
 
-The `role` on `port` is the physical map. There is no second abstraction document.
+The `role` on `port` is the physical map.
 
 #### block
 
@@ -217,7 +243,7 @@ The `role` on `port` is the physical map. There is no second abstraction documen
 block <dotted.name> [base <hex>] [size <hex>] [width <int>] [region <name>] [@ source]
 ```
 
-A named address window. Nesting is a dotted name (`dma_regs.csr`), not nested XML.
+A named address window. Nesting is a dotted name (`dma_regs.csr`).
 
 #### fileset
 
@@ -249,8 +275,7 @@ Signals that share a clock. The statement name is the clock.
 timing port <name> clock <name> delay <int> [edge <rise|fall>] [kind <min|max>] [@ source]
 ```
 
-Port delay as a **percent of the named clock's cycle** (integer 0–100). This is not SDC
-and does not encode setup/hold in nanoseconds. Values outside 0–100 fail the parse.
+Port delay as a **percent of the named clock's cycle** (integer 0–100). Values outside 0–100 fail the parse.
 
 #### mode
 
@@ -258,9 +283,8 @@ and does not encode setup/hold in nanoseconds. Values outside 0–100 fail the p
 mode <name> [when field:<dotted.name> = <hex>] [@ source]
 ```
 
-A named operating mode. The optional `when` clause is a single resolved equality, not
-an XPath or boolean expression. If the condition is not `field:NAME = 0xNN`, the parse
-fails. A second `when` on the same line also fails. Do not last-win.
+A named operating mode. The optional `when` clause is a single equality `field:NAME = 0xNN`.
+A second `when` on the same line fails.
 
 #### access
 
@@ -268,8 +292,7 @@ fails. A second `when` on the same line also fails. Do not last-win.
 access field:<dotted.name> sw <access> [mode <name>] [@ source]
 ```
 
-Software access for a field, optionally under a named mode. Use this when a field has
-more than one access policy. Do not duplicate the field line.
+Software access for a field, optionally under a named mode.
 
 #### alias
 
@@ -284,11 +307,10 @@ a `confirmed` `bind field:A -> field:B` so the graph has one relationship type, 
 #### ext
 
 ```
-ext vendor <name> key <name> value <atom> [@ source]
+ext vendor <name> key <dotted.name> value <atom> [@ source]
 ```
 
-A typed vendor key/value. Never nested XML. If a fact is worth recording, prefer a real
-keyword; use `ext` only for typed atoms that have no statement of their own.
+A typed vendor key/value. Unknown vendors and keys parse and emit unchanged.
 
 ### SoC Integration Facts
 
@@ -340,6 +362,47 @@ vplan <id> <description> [signals <comma-list>] [registers <comma-list>] [@ sour
 
 A verification plan item.
 
+### Fail / Sim Ticket Facts
+
+A `fail` subject is a sim (or compile/elab) ticket. Its body is `event`, `wave`,
+`ticket`, `cluster`, `file`, `fileset`, `finding`, `bind`, `claim`, and `evidence`
+only (plus comments and blanks). It reuses `file` and `finding`.
+`emit_fail(snapshot)` renders the fail snapshot alone (header, `event`, `wave`, `fileset`,
+`file`, `ticket`, `cluster`). `emit_document(doc)` is the canonical form and appends
+`bind`, `claim`, `evidence`, and `finding` after it.
+
+#### event
+
+```
+event <error|fatal|warning> [time <int>] [component <atom>] [tag <atom>] [expected <atom>] [actual <atom>] [message <quoted-or-atom>] @ path:line
+```
+
+`@ path:line` is required. Line-less `@` is not an event cite. `time` is decimal sim time. `expected` / `actual` that are hardware values use `0x` hex.
+
+#### wave
+
+```
+wave <dotted.signal> time <int> value <atom> [@ source]
+```
+
+`value` is hex for hardware (`0x00ff`). Signal is the hierarchical name as the waveform names it (`dut.result_o`); quote it only when it holds whitespace or `"`.
+
+#### ticket
+
+```
+ticket blame <rtl|tb|env|insufficient_evidence> [confidence <float>] [owner design|dv|infra] [cluster <atom>] [summary <quoted-string>] [@ path:line]
+```
+
+`summary` is an optional quoted fact string (what failed). Omit `confidence` and `owner` when they are not known. Do not invent them.
+A trailing `@` is optional; when present it must include a line `>= 1`. `@ sim.log` without a line fails.
+Detector `component` names and UVM/scoreboard words do not select `blame tb`. Ticket blame is optional metadata; it does not ground a conclusion. A ticket without `claim` + `evidence` cannot emit `validity supported`.
+
+#### cluster
+
+```
+cluster <id> [count <int>] [signature <quoted-or-atom>] [@ source]
+```
+
 ### Cross-Artifact Relationships
 
 #### bind
@@ -348,10 +411,11 @@ A verification plan item.
 bind <node_ref> -> <node_ref> [value <hex>] [confidence <float>] [confirmed|proposed] [@ source]
 ```
 
-A `node_ref` has the form `<kind>:<dotted.name>` where kind is one of:
+A `node_ref` has the form `<kind>:<id>`. The id is everything after the first `:` (a bareword such as `dma_regs.CONTROL.EN`, `e-wave`, or `_87_`). Kind is one of:
 `register`, `field`, `port`, `interrupt`, `reset`, `clock`, `param`, `define`,
 `assertion`, `region`, `wrapper`, `vplan`, `signal`, `bus`, `protocol`, `mode`,
-`fileset`, `block`, `file`.
+`fileset`, `block`, `file`, `claim`, `evidence`, `attempt`, `event`, `wave`,
+`ticket`, `cluster`, `focus`, `object`.
 
 Bind is the only relationship verb. Bus-to-bus links are `bind bus:a -> bus:b`.
 There is no `connect` statement.
@@ -365,13 +429,22 @@ Trust tiers:
 #### finding
 
 ```
-finding <rule_id> <status> <severity> <"title"> [before <v>] [after <v>] [register <name>] [field <name>] [port <name>] [reset_sig <name>] [candidate_reset_sig <name>] [offset <hex>] [offset_after <hex>] [confidence <float>] [reasons <comma-list>] [desc <"text">] [@ source]...
+finding <rule_id> <severity> <"title"> [before <v>] [after <v>] [register <name>] [field <name>] [port <name>] [reset_sig <name>] [candidate_reset_sig <name>] [offset <hex>] [offset_after <hex>] [confidence <float>] [reasons <comma-list>] [desc <"text">] [@ source]...
 ```
 
-Status: `confirmed`, `proposed`, `unknown`.
 Severity: `blocking`, `warning`, `info`.
 Title must be a quoted string.
-Multiple source annotations are permitted.
+Multiple source annotations are permitted. Every `@` on a finding must include a line `>= 1`.
+
+#### claim / evidence
+
+```
+claim <id> subject <atom> predicate <atom> value <atom> validity <token> [ownership <atom>] [evidence <id>]... [@ source]
+evidence <id> provenance <token> cite <path:line|wave <sig> time <n>> [note <"text">]
+```
+
+`validity` and `provenance` tokens are closed sets (see `tof/grammar.ebnf`). `validity supported` and `refuted` require at least one `evidence` id. A ticket is not evidence. A wave cite is never `artifact=signal, line=time`.
+Claim and evidence ids are barewords (`c1`, `e-wave`); they are never quoted.
 
 ## Extension
 

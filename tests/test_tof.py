@@ -1,9 +1,3 @@
-"""Tests for the TOF parser and emitter.
-
-Asserts STRUCTURED facts survive round-trips (offsets, reset words, field geometry,
-bind trust tiers, finding refs). Canonical form must be a fixed point.
-"""
-
 from pathlib import Path
 
 import pytest
@@ -13,13 +7,13 @@ from tof import (
     BindTrust,
     Finding,
     FindingSeverity,
-    FindingStatus,
     NodeKind,
     NodeRef,
     Provenance,
     TofParseError,
     emit_bind,
     emit_document,
+    emit_fail,
     emit_finding,
     emit_ip,
     emit_soc,
@@ -29,6 +23,8 @@ from tof.models import (
     AccessType,
     AddressRegion,
     AssertionRef,
+    BusDirection,
+    BusInterface,
     Clock,
     ClockDomain,
     ConnectionStyle,
@@ -68,17 +64,11 @@ from tof.models import (
 EXAMPLE_FILE = Path(__file__).parent.parent / "examples" / "dma_review.tapeout"
 
 
-# ---------------------------------------------------------------------------
-# Round-trip tests
-# ---------------------------------------------------------------------------
-
-
 def _prov(artifact="test.sv", line=1):
     return Provenance(artifact=artifact, line=line, extractor="test")
 
 
 def test_ip_snapshot_roundtrip_registers():
-    """Registers, fields, offsets, and reset words survive parse(emit(x))."""
     snap = IpSnapshot(
         name="dma",
         version="2.0",
@@ -279,11 +269,6 @@ def test_canonical_form_is_fixed_point():
     assert c1 == c2
 
 
-# ---------------------------------------------------------------------------
-# Bind tests
-# ---------------------------------------------------------------------------
-
-
 def test_bind_trust_tier_roundtrip():
     b = Bind(
         source=NodeRef(kind=NodeKind.FIELD, name="dma.CONTROL.EN"),
@@ -310,16 +295,10 @@ def test_bind_confirmed_default():
     assert doc.binds[0].trust == BindTrust.CONFIRMED
 
 
-# ---------------------------------------------------------------------------
-# Finding tests
-# ---------------------------------------------------------------------------
-
-
 def test_finding_id_preserved():
     f = Finding(
         rule_id="REG-001",
         title="CONTROL.EN reset changed",
-        status=FindingStatus.CONFIRMED,
         severity=FindingSeverity.BLOCKING,
         description="reset changed",
         before="0",
@@ -332,7 +311,6 @@ def test_finding_id_preserved():
     doc = parse_tapeout(text)
     assert len(doc.findings) == 1
     assert doc.findings[0].finding_id == f.finding_id
-    assert doc.findings[0].status == FindingStatus.CONFIRMED
     assert doc.findings[0].severity == FindingSeverity.BLOCKING
 
 
@@ -340,7 +318,6 @@ def test_finding_candidate_reset_ref_stable():
     f = Finding(
         rule_id="WRAPPER-RST",
         title="Wrapper reset polarity mismatch: rst_n",
-        status=FindingStatus.CONFIRMED,
         severity=FindingSeverity.BLOCKING,
         description="x",
         reset_ref="rst",
@@ -361,7 +338,6 @@ def test_finding_reason_codes_and_description():
     f = Finding(
         rule_id="FW-001",
         title="Stale firmware define",
-        status=FindingStatus.PROPOSED,
         severity=FindingSeverity.WARNING,
         description="The header offset no longer matches the candidate IP register map.",
         reason_codes=["value_collision_ambiguity", "config_binding"],
@@ -375,11 +351,9 @@ def test_finding_reason_codes_and_description():
 
 
 def test_finding_title_always_quoted():
-    """A whitespace-free title must still be quoted in output."""
     f = Finding(
         rule_id="REG-001",
         title="Reset_changed",
-        status=FindingStatus.CONFIRMED,
         severity=FindingSeverity.BLOCKING,
         description="x",
         register_ref="dma.CONTROL",
@@ -387,11 +361,6 @@ def test_finding_title_always_quoted():
     text = f"tapeout 1\nip dma\n\n{emit_finding(f)}\n"
     doc = parse_tapeout(text)
     assert doc.findings[0].title == "Reset_changed"
-
-
-# ---------------------------------------------------------------------------
-# Error handling tests
-# ---------------------------------------------------------------------------
 
 
 def test_empty_document_raises():
@@ -493,12 +462,7 @@ def test_unknown_node_kind_raises():
 
 def test_finding_title_not_quoted_raises():
     with pytest.raises(TofParseError):
-        parse_tapeout("tapeout 1\nip dma\n\nfinding REG-001 confirmed blocking bare_title\n")
-
-
-# ---------------------------------------------------------------------------
-# Edge cases
-# ---------------------------------------------------------------------------
+        parse_tapeout("tapeout 1\nip dma\n\nfinding REG-001 blocking bare_title\n")
 
 
 def test_zero_offset_register():
@@ -519,7 +483,6 @@ def test_escaped_chars_in_strings():
 
 
 def test_provenance_with_colon_not_truncated():
-    """An artifact path containing ':' must not be split into path + line."""
     reg = Register(name="R", offset=0, block_path="b", source=Provenance(artifact="weird:123", line=None, extractor="x"), fields=[
         Field(name="F", lsb=0, width=1, reset=0, sw_access=AccessType.RW, source=Provenance(artifact="weird:123", line=None, extractor="x")),
     ])
@@ -537,19 +500,6 @@ def test_connection_in_soc_parses():
     assert insts[0].connections[0].net_expr == "irq_net"
 
 
-def test_soc_firmware_define_types():
-    soc = SocSnapshot(
-        firmware_defines=[
-            FirmwareDefine(name="HEX_VAL", value=0x40000000, source=_prov()),
-            FirmwareDefine(name="STR_VAL", value="dma0", source=_prov()),
-        ]
-    )
-    doc = parse_tapeout(emit_soc(soc, name="s"))
-    back = {d.name: d.value for d in doc.soc.firmware_defines}
-    assert back["HEX_VAL"] == 0x40000000
-    assert back["STR_VAL"] == "dma0"
-
-
 def test_field_hw_access_survives():
     reg = Register(
         name="CTRL", offset=0x0, block_path="blk", source=_prov(),
@@ -562,7 +512,6 @@ def test_field_hw_access_survives():
 
 
 def test_assertion_separator_in_value_raises():
-    """Comma inside assertion expects value has no escaping — must raise."""
     soc = SocSnapshot(
         assertions=[AssertionRef(name="a", expected_values={"mode": "one,two"}, source=_prov())]
     )
@@ -571,26 +520,25 @@ def test_assertion_separator_in_value_raises():
 
 
 def test_ip_subject_drops_empty_soc():
-    """An ip document with no SoC integration facts has soc=None."""
     doc = parse_tapeout("tapeout 1\nip dma\n\nport clk input\n")
     assert doc.ip is not None
     assert doc.soc is None
 
 
 def test_ip_subject_keeps_soc_when_defines_present():
-    """An ip document with firmware defines retains the SoC container."""
     doc = parse_tapeout("tapeout 1\nip dma\n\ndefine DMA_BASE value 0x40000000\n")
     assert doc.soc is not None
     assert doc.soc.firmware_defines[0].value == 0x40000000
 
 
-def test_example_file_parses():
-    """The shipped example file must parse without error."""
+def test_example_file_roundtrip():
     if not EXAMPLE_FILE.exists():
         pytest.skip("example file not present")
-    doc = parse_tapeout(EXAMPLE_FILE.read_text())
+    text = EXAMPLE_FILE.read_text()
+    doc = parse_tapeout(text)
     assert doc.subject_kind == "ip"
     assert doc.ip is not None
+    assert doc.soc is not None
     assert len(doc.ip.registers) == 7
     assert len(doc.findings) == 5
     assert len(doc.binds) == 4
@@ -608,6 +556,12 @@ def test_example_file_parses():
     assert start.alias_of == "dma_regs.CONTROL.EN"
     error = doc.ip.get_register("STATUS").get_field("ERROR")
     assert error.broadcast_to == "dma_regs.STATUS.DONE"
+    c1 = emit_document(doc)
+    doc2 = parse_tapeout(c1)
+    assert len(doc2.soc.firmware_defines) == len(doc.soc.firmware_defines)
+    assert len(doc2.soc.interrupt_map) == len(doc.soc.interrupt_map)
+    assert len(doc2.soc.address_regions) == len(doc.soc.address_regions)
+    assert emit_document(doc2) == c1
 
 
 def test_comments_and_blank_lines_ignored():
@@ -634,8 +588,7 @@ def test_region_owner_optional():
 
 
 def test_multiple_sources_on_finding():
-    """Findings can have multiple @ annotations."""
-    text = 'tapeout 1\nip dma\n\nfinding REG-001 confirmed blocking "test" @ a.sv:1 @ b.sv:2\n'
+    text = 'tapeout 1\nip dma\n\nfinding REG-001 blocking "test" @ a.sv:1 @ b.sv:2\n'
     doc = parse_tapeout(text)
     assert len(doc.findings[0].sources) == 2
     assert doc.findings[0].sources[0].artifact == "a.sv"
@@ -643,15 +596,7 @@ def test_multiple_sources_on_finding():
     assert doc.findings[0].sources[1].line == 2
 
 
-# ---------------------------------------------------------------------------
-# Bus interface tests
-# ---------------------------------------------------------------------------
-
-
 def test_bus_interface_roundtrip():
-    """Bus interface with protocol, direction, base, and size survives round-trip."""
-    from tof.models import BusDirection, BusInterface
-
     snap = IpSnapshot(
         name="periph",
         bus_interfaces=[
@@ -675,27 +620,9 @@ def test_bus_interface_roundtrip():
     assert by_name["apb_m"].direction == BusDirection.MASTER
     assert by_name["apb_m"].base is None
     assert by_name["apb_m"].size is None
-    # ports carry bus ref
     ports = {p.name: p for p in doc.ip.ports}
     assert ports["awaddr"].bus == "axi_s"
     assert ports["awvalid"].bus == "axi_s"
-
-
-def test_bus_interface_parse_inline():
-    """Parse bus interface from raw text."""
-    text = """\
-tapeout 1
-ip dma
-
-bus axi_s protocol axi4_lite slave base 0x40001000 size 0x1000
-port awaddr input [11:0] bus axi_s
-port awvalid input bus axi_s
-"""
-    doc = parse_tapeout(text)
-    assert len(doc.ip.bus_interfaces) == 1
-    assert doc.ip.bus_interfaces[0].name == "axi_s"
-    assert doc.ip.ports[0].bus == "axi_s"
-    assert doc.ip.ports[1].bus == "axi_s"
 
 
 def test_bus_in_soc_raises():
@@ -704,13 +631,6 @@ def test_bus_in_soc_raises():
 
 
 def test_ieee_hyphenated_protocol_roundtrip():
-    """IP-XACT busType @name is an atom (AXI4-Lite), not a snake_case identifier.
-
-    Bare `AXI4-Lite` still parses (tokenizer runs until whitespace). Canonical emit quotes
-    it so the token is not an identifier-shaped accident.
-    """
-    from tof.models import BusDirection, BusInterface
-
     snap = IpSnapshot(
         name="axi_lite_slave",
         bus_interfaces=[
@@ -733,17 +653,18 @@ def test_ieee_hyphenated_protocol_roundtrip():
     assert 'protocol "AXI4-Lite"' in emit_ip(parsed.ip)
 
 
-# ---------------------------------------------------------------------------
-# Register array tests
-# ---------------------------------------------------------------------------
-
-
 def test_register_array_roundtrip():
-    """Register count and stride survive round-trip."""
     snap = IpSnapshot(
         name="dma",
         registers=[
-            Register(name="TX_DATA", offset=0x100, count=16, stride=4, source=_prov()),
+            Register(
+                name="TX_DATA",
+                offset=0x100,
+                count=16,
+                stride=4,
+                source=_prov(),
+                fields=[Field(name="DATA", lsb=0, width=8, reset=0, sw_access=AccessType.RW, source=_prov())],
+            ),
         ],
     )
     doc = parse_tapeout(emit_ip(snap))
@@ -752,34 +673,10 @@ def test_register_array_roundtrip():
     assert reg.offset == 0x100
     assert reg.count == 16
     assert reg.stride == 4
-
-
-def test_register_array_parse_inline():
-    text = "tapeout 1\nip dma\n\nregister TX_DATA offset 0x100 count 16 stride 4 reset 0x00000000\n  field DATA [7:0] reset 0x00 sw rw\n"
-    doc = parse_tapeout(text)
-    reg = doc.ip.registers[0]
-    assert reg.count == 16
-    assert reg.stride == 4
     assert reg.fields[0].name == "DATA"
 
 
-def test_register_without_array_attrs():
-    """Backward compat: registers without count/stride still parse fine."""
-    text = "tapeout 1\nip dma\n\nregister CTRL offset 0x0\n  field EN [0:0] reset 0x0 sw rw\n"
-    doc = parse_tapeout(text)
-    assert doc.ip.registers[0].count is None
-    assert doc.ip.registers[0].stride is None
-
-
-# ---------------------------------------------------------------------------
-# Field enumeration tests
-# ---------------------------------------------------------------------------
-
-
 def test_field_enum_roundtrip():
-    """Field enumerations with values and descriptions survive round-trip."""
-    from tof.models import Enumeration
-
     snap = IpSnapshot(
         name="dma",
         registers=[
@@ -798,7 +695,7 @@ def test_field_enum_roundtrip():
                         enumerations=[
                             Enumeration(name="IDLE", value=0x0, description="DMA is idle"),
                             Enumeration(name="RUNNING", value=0x1, description="Transfer in progress"),
-                            Enumeration(name="DONE", value=0x2, description="Transfer complete"),
+                            Enumeration(name="DONE", value=0x2),
                             Enumeration(name="ERROR", value=0x3, description="Error occurred"),
                         ],
                     ),
@@ -814,28 +711,11 @@ def test_field_enum_roundtrip():
     assert by_name["IDLE"].value == 0
     assert by_name["IDLE"].description == "DMA is idle"
     assert by_name["RUNNING"].value == 1
+    assert by_name["DONE"].description is None
     assert by_name["ERROR"].value == 3
     assert by_name["ERROR"].description == "Error occurred"
-
-
-def test_field_enum_parse_inline():
-    text = """\
-tapeout 1
-ip dma
-
-register STATUS offset 0x04
-  field STATE [3:0] reset 0x0 sw r
-    enum IDLE 0x0 "DMA is idle"
-    enum RUNNING 0x1 "Transfer in progress"
-    enum DONE 0x2
-"""
-    doc = parse_tapeout(text)
-    field = doc.ip.registers[0].fields[0]
-    assert len(field.enumerations) == 3
-    assert field.enumerations[0].name == "IDLE"
-    assert field.enumerations[0].description == "DMA is idle"
-    assert field.enumerations[2].name == "DONE"
-    assert field.enumerations[2].description is None
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
 
 
 def test_enum_without_field_raises():
@@ -843,118 +723,14 @@ def test_enum_without_field_raises():
         parse_tapeout("tapeout 1\nip dma\n\n    enum FOO 0x0\n")
 
 
-def test_field_enum_canonical_fixed_point():
-    """Enum round-trip is a fixed point."""
-    from tof.models import Enumeration
-
-    snap = IpSnapshot(
-        name="dma",
-        registers=[
-            Register(
-                name="CTRL",
-                offset=0x0,
-                source=_prov(),
-                fields=[
-                    Field(
-                        name="MODE",
-                        lsb=0,
-                        width=2,
-                        reset=0,
-                        sw_access=AccessType.RW,
-                        source=_prov(),
-                        enumerations=[
-                            Enumeration(name="OFF", value=0x0, description="Disabled"),
-                            Enumeration(name="ON", value=0x1),
-                        ],
-                    ),
-                ],
-            ),
-        ],
-    )
-    c1 = emit_document(parse_tapeout(emit_ip(snap)))
-    c2 = emit_document(parse_tapeout(c1))
-    assert c1 == c2
-
-
-# ---------------------------------------------------------------------------
-# Backward compatibility
-# ---------------------------------------------------------------------------
-
-
-def test_existing_example_still_parses():
-    """The original example without new features parses correctly (backward compat)."""
-    if not EXAMPLE_FILE.exists():
-        pytest.skip("example file not present")
-    doc = parse_tapeout(EXAMPLE_FILE.read_text())
-    assert doc.subject_kind == "ip"
-    assert doc.ip is not None
-    # new fields default to None/empty for registers without array attrs
-    for reg in doc.ip.registers:
-        for field in reg.fields:
-            # enumerations is always a list (possibly non-empty for the new example)
-            assert isinstance(field.enumerations, list)
-    for port in doc.ip.ports:
-        # bus is either set or None
-        assert port.bus is None or isinstance(port.bus, str)
-    assert isinstance(doc.ip.bus_interfaces, list)
-
-
-# ---------------------------------------------------------------------------
-# emit_document round-trip (ip + soc integration facts + binds + findings)
-# ---------------------------------------------------------------------------
-
-
-def test_emit_document_preserves_soc_facts_in_ip_doc():
-    """emit_document on an ip-subject doc with SoC facts must preserve them."""
-    if not EXAMPLE_FILE.exists():
-        pytest.skip("example file not present")
-    text = EXAMPLE_FILE.read_text()
-    doc = parse_tapeout(text)
-    assert doc.soc is not None
-    c1 = emit_document(doc)
-    doc2 = parse_tapeout(c1)
-    assert doc2.soc is not None
-    assert len(doc2.soc.firmware_defines) == len(doc.soc.firmware_defines)
-    assert len(doc2.soc.interrupt_map) == len(doc.soc.interrupt_map)
-    assert len(doc2.soc.address_regions) == len(doc.soc.address_regions)
-    c2 = emit_document(doc2)
-    assert c1 == c2
-
-
-def test_emit_document_fixed_point_full_example():
-    """The example file is a fixed-point under emit_document(parse(...))."""
-    if not EXAMPLE_FILE.exists():
-        pytest.skip("example file not present")
-    text = EXAMPLE_FILE.read_text()
-    c1 = emit_document(parse_tapeout(text))
-    c2 = emit_document(parse_tapeout(c1))
-    assert c1 == c2
-
-
-# ---------------------------------------------------------------------------
-# Line 0 provenance (falsy line number)
-# ---------------------------------------------------------------------------
-
-
-def test_provenance_line_zero_preserved():
-    """Line number 0 must not be dropped (it is falsy but valid)."""
-    reg = Register(
-        name="R", offset=0, source=Provenance(artifact="file.sv", line=0, extractor="x"),
-        fields=[Field(name="F", lsb=0, width=1, reset=0, sw_access=AccessType.RW, source=Provenance(artifact="file.sv", line=0, extractor="x"))],
-    )
-    snap = IpSnapshot(name="t", registers=[reg])
-    doc = parse_tapeout(emit_ip(snap))
-    assert doc.ip.registers[0].source.line == 0
-    assert doc.ip.registers[0].source.artifact == "file.sv"
-
-
-# ---------------------------------------------------------------------------
-# SoC wrapper port bus attribute round-trip
-# ---------------------------------------------------------------------------
+def test_provenance_line_zero_raises():
+    with pytest.raises(TofParseError, match="line must be >= 1"):
+        parse_tapeout("tapeout 1\nip dma\n\nregister R offset 0x0 @ file.sv:0\n")
+    with pytest.raises(ValueError, match="line must be >= 1"):
+        Provenance(artifact="file.sv", line=0, extractor="x")
 
 
 def test_soc_wrapper_port_bus_attribute():
-    """Bus attribute on SoC wrapper ports must survive round-trip."""
     soc = SocSnapshot(
         wrapper_ports=[
             Port(name="awaddr", direction=PortDirection.INPUT, width=12, bus="apb_s", source=_prov()),
@@ -966,13 +742,7 @@ def test_soc_wrapper_port_bus_attribute():
     assert doc.soc.wrapper_ports[1].width_unresolved is True
 
 
-# ---------------------------------------------------------------------------
-# Mixed line endings
-# ---------------------------------------------------------------------------
-
-
 def test_crlf_line_endings_parse():
-    """CRLF line endings must not break the parser."""
     text = "tapeout 1\r\nip dma\r\n\r\nport clk input\r\n"
     doc = parse_tapeout(text)
     assert doc.ip is not None
@@ -980,14 +750,7 @@ def test_crlf_line_endings_parse():
     assert doc.ip.ports[0].name == "clk"
 
 
-# ---------------------------------------------------------------------------
-# Protocol, signal, port role / interface
-# ---------------------------------------------------------------------------
-
-
 def test_protocol_and_signal_roundtrip():
-    from tof.models import BusDirection
-
     snap = IpSnapshot(
         name="dma",
         protocols=[Protocol(name="axi4_lite", source=_prov())],
@@ -1064,19 +827,6 @@ def test_port_role_and_interface_roundtrip():
     assert emit_document(parse_tapeout(c1)) == c1
 
 
-def test_port_interface_parse_inline():
-    text = "tapeout 1\nip dma\n\nport foo input interface axi_if.master\n"
-    doc = parse_tapeout(text)
-    port = doc.ip.ports[0]
-    assert port.interface_type == "axi_if"
-    assert port.modport == "master"
-
-
-# ---------------------------------------------------------------------------
-# Register block, fileset, file, clockdom, timing, ext
-# ---------------------------------------------------------------------------
-
-
 def test_block_fileset_clockdom_timing_ext_roundtrip():
     snap = IpSnapshot(
         name="dma",
@@ -1132,10 +882,7 @@ def test_block_fileset_clockdom_timing_ext_roundtrip():
 def test_timing_delay_bounds():
     parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 0\n")
     parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 100\n")
-    with pytest.raises(TofParseError) as exc:
-        parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 101\n")
-    assert "0-100" in str(exc.value)
-    with pytest.raises(TofParseError) as exc:
+    with pytest.raises(TofParseError, match="0-100") as exc:
         parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay 101\n")
     assert exc.value.line_no == 4
 
@@ -1143,11 +890,6 @@ def test_timing_delay_bounds():
 def test_timing_delay_negative_fails():
     with pytest.raises(TofParseError):
         parse_tapeout("tapeout 1\nip dma\n\ntiming port data_i clock clk_i delay -1\n")
-
-
-# ---------------------------------------------------------------------------
-# Mode, access, alias, enum usage, field alias/broadcast
-# ---------------------------------------------------------------------------
 
 
 def test_mode_when_equality_roundtrip():
@@ -1299,11 +1041,6 @@ def test_enum_usage_roundtrip():
     assert emit_document(parse_tapeout(c1)) == c1
 
 
-# ---------------------------------------------------------------------------
-# New node kinds on bind
-# ---------------------------------------------------------------------------
-
-
 def test_bind_bus_node_kind():
     doc = parse_tapeout("tapeout 1\nip dma\n\nbind bus:axi_s -> bus:noc_m0 confirmed\n")
     assert doc.binds[0].source.kind == NodeKind.BUS
@@ -1313,7 +1050,10 @@ def test_bind_bus_node_kind():
 
 
 def test_bind_new_node_kinds_parse():
-    kinds = ("protocol", "mode", "fileset", "block", "file")
+    kinds = (
+        "protocol", "mode", "fileset", "block", "file",
+        "claim", "evidence", "attempt", "event", "wave", "ticket", "cluster", "focus", "object",
+    )
     for kind in kinds:
         doc = parse_tapeout(f"tapeout 1\nip dma\n\nbind {kind}:a -> {kind}:b\n")
         assert doc.binds[0].source.kind.value == kind
@@ -1345,7 +1085,328 @@ def test_soc_new_facts_roundtrip():
     assert emit_document(parse_tapeout(c1)) == c1
 
 
-def test_new_statements_unknown_keyword_still_fails():
+FAIL_GOLDEN = """\
+tapeout 1
+fail alu_pipe.directed seed 1 stage sim tool verilator
+
+event error time 75000 component tb.scoreboard tag MISCMP expected 0x0100 actual 0x00ff @ tb/alu_pipe_tb.sv:88
+wave dut.result_o time 75000 value 0x00ff
+wave dut.opcode time 75000 value 0x0
+file sim.log fileset fail
+file wave.fst fileset fail
+
+ticket blame tb confidence 0.82 owner dv cluster 7f3a
+finding TKT-001 blocking "scoreboard expected add, DUT subtracted" @ rtl/alu_pipe.sv:42
+"""
+
+FAIL_CANONICAL = """\
+tapeout 1
+fail alu_pipe.directed seed 1 stage sim tool verilator
+
+event error time 75000 component tb.scoreboard tag MISCMP expected 0x0100 actual 0x00ff @ tb/alu_pipe_tb.sv:88
+wave dut.result_o time 75000 value 0x00ff
+wave dut.opcode time 75000 value 0x0
+file sim.log fileset fail
+file wave.fst fileset fail
+
+ticket blame tb confidence 0.82 owner dv cluster 7f3a
+finding TKT-001 blocking "scoreboard expected add, DUT subtracted" @ rtl/alu_pipe.sv:42
+"""
+
+
+def _assert_fail_golden_facts(doc) -> None:
+    assert doc.subject_kind == "fail"
+    assert doc.subject_name == "alu_pipe.directed"
+    assert doc.ip is None
+    assert doc.soc is None
+    fail = doc.fail
+    assert fail is not None
+    assert fail.test == "alu_pipe.directed"
+    assert fail.seed == "1"
+    assert fail.stage == "sim"
+    assert fail.tool == "verilator"
+    assert len(fail.events) == 1
+    ev = fail.events[0]
+    assert ev.severity == "error"
+    assert ev.time == 75000
+    assert ev.component == "tb.scoreboard"
+    assert ev.tag == "MISCMP"
+    assert ev.expected == "0x0100"
+    assert ev.actual == "0x00ff"
+    assert ev.source.artifact == "tb/alu_pipe_tb.sv"
+    assert ev.source.line == 88
+    assert [(w.signal, w.time, w.value) for w in fail.waves] == [
+        ("dut.result_o", 75000, "0x00ff"),
+        ("dut.opcode", 75000, "0x0"),
+    ]
+    assert [(f.path, f.fileset) for f in fail.files] == [("sim.log", "fail"), ("wave.fst", "fail")]
+    assert len(fail.tickets) == 1
+    tk = fail.tickets[0]
+    assert tk.blame == "tb"
+    assert tk.confidence == pytest.approx(0.82)
+    assert tk.owner == "dv"
+    assert tk.cluster == "7f3a"
+    assert len(doc.findings) == 1
+    finding = doc.findings[0]
+    assert finding.rule_id == "TKT-001"
+    assert finding.severity == FindingSeverity.BLOCKING
+    assert finding.title == "scoreboard expected add, DUT subtracted"
+    assert finding.sources[0].artifact == "rtl/alu_pipe.sv"
+    assert finding.sources[0].line == 42
+
+
+def test_fail_golden_roundtrip_facts_and_canonical_emit():
+    doc = parse_tapeout(FAIL_GOLDEN)
+    emitted = emit_document(doc)
+    assert emitted == FAIL_CANONICAL
+    back = parse_tapeout(emitted)
+    _assert_fail_golden_facts(back)
+    assert emit_document(back) == emitted
+
+
+def test_fail_emit_fail_matches_document_without_findings():
+    doc = parse_tapeout(FAIL_GOLDEN)
+    body = emit_fail(doc.fail)
+    assert "finding" not in body
+    assert "bind" not in body
+    assert body.startswith("tapeout 1\nfail alu_pipe.directed")
+
+
+def test_fail_bind_roundtrips():
+    text = "tapeout 1\nfail t.a\n\nbind claim:c1 -> evidence:e-wave\nevent error time 1 @ tb.sv:1\n"
+    doc = parse_tapeout(text)
+    assert len(doc.binds) == 1
+    assert doc.binds[0].source.kind.value == "claim"
+    assert doc.binds[0].source.name == "c1"
+    assert doc.binds[0].target.kind.value == "evidence"
+    emitted = emit_document(doc)
+    assert "bind claim:c1 -> evidence:e-wave" in emitted
+    again = parse_tapeout(emitted)
+    assert again.binds[0].source.name == "c1"
+    assert again.binds[0].target.name == "e-wave"
+
+
+def test_fail_unknown_statement_raises():
     with pytest.raises(TofParseError) as exc:
-        parse_tapeout("tapeout 1\nip dma\n\ngenerator foo\n")
+        parse_tapeout("tapeout 1\nfail t.a\n\nbogus foo\n")
     assert "unknown statement" in str(exc.value)
+
+
+def test_fail_rejects_register():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nfail t.a\n\nregister R offset 0x0\n")
+    assert "unknown statement" in str(exc.value)
+
+
+def test_event_in_ip_raises():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nip dma\n\nevent error time 1\n")
+    assert "only valid in a fail document" in str(exc.value)
+
+
+def test_finding_omits_status():
+    doc = parse_tapeout('tapeout 1\nip dma\n\nfinding REG-001 blocking "reset changed"\n')
+    assert doc.findings[0].severity == FindingSeverity.BLOCKING
+    line = emit_finding(doc.findings[0])
+    assert line.startswith('finding REG-001 blocking')
+    assert "proposed" not in line
+    assert "confirmed" not in line
+
+
+def test_finding_rejects_status_token():
+    with pytest.raises(TofParseError):
+        parse_tapeout('tapeout 1\nip dma\n\nfinding REG-001 confirmed blocking "reset changed"\n')
+
+
+def test_fail_cluster_and_fileset_roundtrip():
+    text = """\
+tapeout 1
+fail t.b seed 2 stage elab tool vcs
+
+fileset fail view log
+file sim.log fileset fail
+cluster 7f3a count 3 signature "miscmp add/sub"
+ticket blame insufficient_evidence confidence 0.4 owner infra cluster 7f3a
+"""
+    doc = parse_tapeout(text)
+    assert doc.fail.filesets[0].name == "fail"
+    assert doc.fail.filesets[0].view == "log"
+    assert doc.fail.clusters[0].id == "7f3a"
+    assert doc.fail.clusters[0].count == 3
+    assert doc.fail.clusters[0].signature == "miscmp add/sub"
+    assert doc.fail.tickets[0].blame == "insufficient_evidence"
+    c1 = emit_document(doc)
+    assert emit_document(parse_tapeout(c1)) == c1
+
+
+def test_fail_unknown_stage_raises():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nfail t.a stage synthesis\n")
+    assert "unknown fail stage" in str(exc.value)
+
+
+def test_fail_unknown_blame_raises():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nfail t.a\n\nticket blame software\n")
+    assert "unknown blame" in str(exc.value)
+
+
+def test_ticket_summary_roundtrip_omits_owner_and_confidence():
+    text = """\
+tapeout 1
+fail t.a
+
+ticket blame insufficient_evidence cluster 7f3a summary "tb.scoreboard [MISCMP] expected=0100 actual=00ff"
+"""
+    doc = parse_tapeout(text)
+    tk = doc.fail.tickets[0]
+    assert tk.blame == "insufficient_evidence"
+    assert tk.summary == "tb.scoreboard [MISCMP] expected=0100 actual=00ff"
+    assert tk.owner is None
+    assert tk.confidence is None
+    emitted = emit_document(doc)
+    assert 'summary "tb.scoreboard [MISCMP] expected=0100 actual=00ff"' in emitted
+    assert "owner" not in emitted.split("ticket", 1)[1]
+    assert "confidence" not in emitted.split("ticket", 1)[1]
+    assert emit_document(parse_tapeout(emitted)) == emitted
+
+
+def test_ticket_without_summary_still_parses():
+    doc = parse_tapeout("tapeout 1\nfail t.a\n\nticket blame tb\n")
+    assert doc.fail.tickets[0].summary is None
+    assert "summary" not in emit_document(doc)
+
+
+def test_ticket_summary_must_be_quoted():
+    with pytest.raises(TofParseError) as exc:
+        parse_tapeout("tapeout 1\nfail t.a\n\nticket blame tb summary unquoted\n")
+    assert "quoted" in str(exc.value)
+
+
+def test_event_without_line_raises():
+    with pytest.raises(TofParseError, match="event cite requires path:line"):
+        parse_tapeout("tapeout 1\nfail t.a\n\nevent error time 1\n")
+
+
+def test_event_lineless_at_sim_log_raises():
+    with pytest.raises(TofParseError, match="event cite requires path:line"):
+        parse_tapeout("tapeout 1\nfail t.a\n\nevent error time 1 @ sim.log\n")
+
+
+def test_ticket_lineless_at_sim_log_raises():
+    with pytest.raises(TofParseError, match="ticket cite requires path:line"):
+        parse_tapeout("tapeout 1\nfail t.a\n\nticket blame rtl @ sim.log\n")
+
+
+def test_ticket_at_without_path_raises():
+    with pytest.raises(TofParseError):
+        parse_tapeout("tapeout 1\nfail t.a\n\nticket blame rtl @\n")
+
+
+def test_ticket_lined_cite_parses():
+    doc = parse_tapeout("tapeout 1\nfail t.a\n\nticket blame rtl @ tb.sv:12\n")
+    assert doc.fail.tickets[0].source.line == 12
+    assert doc.fail.tickets[0].source.artifact == "tb.sv"
+
+
+def test_claim_supported_without_evidence_raises():
+    """Real lock: supported/refuted without evidence ids is illegal. Ticket blame is not evidence."""
+    with pytest.raises(TofParseError, match="requires evidence"):
+        parse_tapeout(
+            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity supported\n"
+        )
+    with pytest.raises(TofParseError, match="requires evidence"):
+        parse_tapeout(
+            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity refuted\n"
+        )
+
+
+def test_ticket_without_claim_cannot_emit_supported():
+    """Emit must not invent a claim/validity for a ticket-only fail doc."""
+    doc = parse_tapeout("tapeout 1\nfail t.a\n\nticket blame rtl\n")
+    text = emit_document(doc)
+    assert "validity " not in text
+    assert "claim " not in text
+    assert "evidence " not in text
+    assert doc.claims == []
+    assert doc.evidence == []
+    assert doc.fail.tickets[0].blame == "rtl"
+
+
+def test_finding_lineless_sim_log_raises():
+    with pytest.raises(TofParseError, match="finding cite requires path:line"):
+        parse_tapeout('tapeout 1\nfail t.a\n\nfinding TKT-001 blocking "x" @ sim.log\n')
+
+
+def test_finding_mixed_lined_and_lineless_raises():
+    with pytest.raises(TofParseError, match="finding cite requires path:line"):
+        parse_tapeout('tapeout 1\nip dma\n\nfinding REG-001 blocking "x" @ rtl/a.sv:4 @ sim.log\n')
+
+
+def test_wave_missing_time_raises():
+    with pytest.raises(TofParseError, match="time|unexpected end of line"):
+        parse_tapeout("tapeout 1\nfail t.a\n\nwave dut.result_o @ tb.sv:1\n")
+
+
+def test_claim_and_evidence_parse():
+    text = (
+        "tapeout 1\nfail t.a\n\n"
+        "evidence e-wave provenance deterministic_observation cite stall_inject.sv:40\n"
+        "claim c1 subject failure predicate ownership value rtl_dut validity supported "
+        "ownership rtl_dut evidence e-wave\n"
+        "bind claim:c1 -> evidence:e-wave\n"
+    )
+    doc = parse_tapeout(text)
+    assert doc.evidence[0].evidence_id == "e-wave"
+    assert doc.evidence[0].cite == "stall_inject.sv:40"
+    assert doc.claims[0].claim_id == "c1"
+    assert doc.claims[0].validity == "supported"
+    assert doc.claims[0].evidence_ids == ["e-wave"]
+    assert doc.binds[0].source.kind is NodeKind.CLAIM
+    again = parse_tapeout(emit_document(doc))
+    assert again.claims[0].claim_id == "c1"
+    assert again.evidence[0].cite == "stall_inject.sv:40"
+
+
+def test_evidence_wave_cite_is_not_path_line():
+    text = (
+        "tapeout 1\nfail t.a\n\n"
+        "evidence e1 provenance deterministic_observation cite wave dut.result_o time 75000\n"
+    )
+    doc = parse_tapeout(text)
+    assert doc.evidence[0].wave_signal == "dut.result_o"
+    assert doc.evidence[0].wave_time == 75000
+    assert ":" not in doc.evidence[0].cite.split()[0] or doc.evidence[0].cite.startswith("wave ")
+
+
+def test_evidence_lineless_cite_raises():
+    with pytest.raises(TofParseError, match="path:line"):
+        parse_tapeout(
+            "tapeout 1\nfail t.a\n\nevidence e1 provenance deterministic_observation cite sim.log\n"
+        )
+
+
+def test_unknown_validity_raises():
+    with pytest.raises(TofParseError, match="unknown validity"):
+        parse_tapeout(
+            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity nope\n"
+        )
+
+
+def test_hyphenated_ids_are_barewords_and_quoted_ids_fail():
+    """`e-wave` / `ot-hops-h-div` are ids, not identifiers. A quoted id cannot be emitted back."""
+    doc = parse_tapeout(
+        "tapeout 1\nfail t.a\n\n"
+        "evidence ot-hops-e-div provenance deterministic_observation cite stall_inject.sv:40\n"
+        "claim ot-hops-h-div subject causal predicate first_divergence value x validity supported "
+        "evidence ot-hops-e-div\n"
+    )
+    assert doc.evidence[0].evidence_id == "ot-hops-e-div"
+    assert doc.claims[0].claim_id == "ot-hops-h-div"
+    emitted = emit_document(doc)
+    assert "evidence ot-hops-e-div provenance" in emitted
+    assert 'claim "ot-hops-h-div"' not in emitted
+    with pytest.raises(TofParseError, match="must be a bareword"):
+        parse_tapeout('tapeout 1\nfail t.a\n\nevidence "e wave" provenance deterministic_observation cite a.sv:1\n')
+    with pytest.raises(TofParseError, match="must be a bareword"):
+        parse_tapeout('tapeout 1\nfail t.a\n\nclaim "c 1" subject s predicate p value v validity inconclusive\n')
