@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from tof._text import _hex, _quote, _quote_always, _quote_path
 from tof.models import (
     TOF_VERSION,
     AccessType,
@@ -37,26 +38,6 @@ from tof.models import (
 )
 
 
-def _escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\t", "\\t")
-
-
-def _quote(value: str) -> str:
-    if value == "" or any(c in value for c in ' \t"@-'):
-        return f'"{_escape(value)}"'
-    return value
-
-
-def _quote_path(value: str) -> str:
-    if value == "" or any(c in value for c in ' \t"@'):
-        return f'"{_escape(value)}"'
-    return value
-
-
-def _quote_always(value: str) -> str:
-    return f'"{_escape(value)}"'
-
-
 def _src(prov: Provenance | None) -> str:
     if prov is None or not prov.artifact:
         return ""
@@ -75,13 +56,6 @@ def _emit_scalar(value: float | str) -> str:
     if isinstance(value, float):
         return repr(value) if "." in repr(value) or "e" in repr(value) else f"{value}.0"
     return _quote_always(str(value))
-
-
-def _hex(value: int, width_bits: int = 32) -> str:
-    nibbles = max(1, (width_bits + 3) // 4)
-    if value < 0:
-        value &= (1 << (nibbles * 4)) - 1
-    return f"0x{value:0{nibbles}x}"
 
 
 def _bitrange(lsb: int, width: int) -> str:

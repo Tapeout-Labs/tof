@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from tof._text import TofParseError, _is_quoted, _lex, _Tokens, _unquote
 from tof.models import (
     MAPPING_RELATIONS,
     TOF_EXTRACTOR,
@@ -115,91 +116,12 @@ _PROVENANCE = frozenset(
 )
 
 
-class TofParseError(ValueError):
-    def __init__(self, line_no: int, message: str) -> None:
-        self.line_no = line_no
-        super().__init__(f"line {line_no}: {message}")
-
-
-class _Tokens:
-    def __init__(self, line_no: int, raw: str = "", tokens: list[str] | None = None) -> None:
-        self.line_no = line_no
-        self.raw = raw
-        self.tokens = _lex(line_no, raw) if tokens is None else tokens
-        self.pos = 0
-
-    def peek(self) -> str | None:
-        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
-
-    def next(self) -> str:
-        if self.pos >= len(self.tokens):
-            raise TofParseError(self.line_no, "unexpected end of line")
-        tok = self.tokens[self.pos]
-        self.pos += 1
-        return tok
-
-    def expect(self, keyword: str) -> None:
-        tok = self.next()
-        if tok != keyword:
-            raise TofParseError(self.line_no, f"expected '{keyword}', got '{tok}'")
-
-    def remaining(self) -> list[str]:
-        rest = self.tokens[self.pos :]
-        self.pos = len(self.tokens)
-        return rest
-
-
-def _lex(line_no: int, raw: str) -> list[str]:
-    tokens: list[str] = []
-    i = 0
-    n = len(raw)
-    while i < n:
-        c = raw[i]
-        if c in " \t":
-            i += 1
-            continue
-        if c == '"':
-            i += 1
-            buf: list[str] = []
-            while i < n:
-                ch = raw[i]
-                if ch == "\\" and i + 1 < n:
-                    nxt = raw[i + 1]
-                    buf.append({"n": "\n", "t": "\t", '"': '"', "\\": "\\"}.get(nxt, nxt))
-                    i += 2
-                    continue
-                if ch == '"':
-                    i += 1
-                    break
-                buf.append(ch)
-                i += 1
-            else:
-                raise TofParseError(line_no, "unterminated quoted string")
-            tokens.append("\0STR\0" + "".join(buf))
-            continue
-        start = i
-        while i < n and raw[i] not in " \t":
-            i += 1
-        tokens.append(raw[start:i])
-    return tokens
-
-
-def _unquote(token: str) -> str:
-    if token.startswith("\0STR\0"):
-        return token[len("\0STR\0") :]
-    return token
-
-
 def _enum(line_no: int, token: str, cls, label: str):
     raw = _unquote(token)
     try:
         return cls(raw)
     except ValueError as exc:
         raise TofParseError(line_no, f"unknown {label} '{raw}'") from exc
-
-
-def _is_quoted(token: str) -> bool:
-    return token.startswith("\0STR\0")
 
 
 def _ref_id(line_no: int, token: str, label: str) -> str:
