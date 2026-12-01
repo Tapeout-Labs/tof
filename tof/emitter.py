@@ -145,8 +145,7 @@ def emit_ip(snapshot: IpSnapshot, top: str | None = None) -> str:
 
     clk_rst: list[str] = [f"clock {_quote(clock.name)}{_src(clock.source)}" for clock in snapshot.clocks]
     clk_rst.extend(
-        f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}"
-        for reset in snapshot.resets
+        f"reset {_quote(reset.name)} polarity {reset.polarity.value}{_src(reset.source)}" for reset in snapshot.resets
     )
     _blank_after(lines, clk_rst)
 
@@ -305,10 +304,7 @@ def _emit_timing(timing: PortTiming) -> str:
 
 
 def _emit_ext(ext: TypedExtension) -> str:
-    return (
-        f"ext vendor {_quote(ext.vendor)} key {_quote(ext.key)} "
-        f"value {_emit_scalar(ext.value)}{_src(ext.source)}"
-    )
+    return f"ext vendor {_quote(ext.vendor)} key {_quote(ext.key)} value {_emit_scalar(ext.value)}{_src(ext.source)}"
 
 
 def _emit_extended_facts(snapshot: IpSnapshot | SocSnapshot) -> list[str]:
@@ -320,18 +316,12 @@ def _emit_extended_facts(snapshot: IpSnapshot | SocSnapshot) -> list[str]:
     )
     _blank_after(
         lines,
-        [
-            _emit_block(b)
-            for b in sorted(snapshot.blocks, key=lambda b: (b.base is None, b.base or 0, b.name))
-        ],
+        [_emit_block(b) for b in sorted(snapshot.blocks, key=lambda b: (b.base is None, b.base or 0, b.name))],
     )
     _blank_after(
         lines,
         [_emit_mode(m) for m in sorted(snapshot.modes, key=lambda m: m.name)]
-        + [
-            _emit_field_access(a)
-            for a in sorted(snapshot.field_accesses, key=lambda a: (a.field, a.mode or ""))
-        ],
+        + [_emit_field_access(a) for a in sorted(snapshot.field_accesses, key=lambda a: (a.field, a.mode or ""))],
     )
     _blank_after(
         lines,
@@ -440,9 +430,7 @@ def emit_bind(bind: Bind) -> str:
 
 
 def emit_finding(finding: Finding) -> str:
-    line = (
-        f"finding {finding.rule_id} {finding.severity.value} {_quote_always(finding.title)}"
-    )
+    line = f"finding {finding.rule_id} {finding.severity.value} {_quote_always(finding.title)}"
     if finding.before is not None:
         line += f" before {_quote(str(finding.before))}"
     if finding.after is not None:

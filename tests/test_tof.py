@@ -89,7 +89,15 @@ def test_ip_snapshot_roundtrip_registers():
                 block_path="regs",
                 source=_prov("r.rdl", 20),
                 fields=[
-                    Field(name="BUSY", lsb=0, width=1, reset=0, sw_access=AccessType.RO, hw_access=AccessType.WO, source=_prov("r.rdl", 21)),
+                    Field(
+                        name="BUSY",
+                        lsb=0,
+                        width=1,
+                        reset=0,
+                        sw_access=AccessType.RO,
+                        hw_access=AccessType.WO,
+                        source=_prov("r.rdl", 21),
+                    ),
                 ],
             ),
         ],
@@ -217,8 +225,23 @@ def test_soc_snapshot_roundtrip():
                 source=_prov(),
             )
         ],
-        assertions=[AssertionRef(name="a_ctrl_en", referenced_signals=["ctrl_en", "rst_n"], expected_values={"ctrl_en": 1}, source=_prov())],
-        verification_plan_items=[VerificationPlanItem(item_id="VP-001", description="Check reset", referenced_signals=["rst_n"], referenced_registers=["CTRL"], source=_prov())],
+        assertions=[
+            AssertionRef(
+                name="a_ctrl_en",
+                referenced_signals=["ctrl_en", "rst_n"],
+                expected_values={"ctrl_en": 1},
+                source=_prov(),
+            )
+        ],
+        verification_plan_items=[
+            VerificationPlanItem(
+                item_id="VP-001",
+                description="Check reset",
+                referenced_signals=["rst_n"],
+                referenced_registers=["CTRL"],
+                source=_prov(),
+            )
+        ],
     )
     doc = parse_tapeout(emit_soc(soc, name="test_soc"))
     assert doc.subject_kind == "soc"
@@ -259,9 +282,14 @@ def test_canonical_form_is_fixed_point():
         version="1.0",
         ports=[Port(name="clk", direction=PortDirection.INPUT, source=_prov())],
         registers=[
-            Register(name="R", offset=0x0, source=_prov(), fields=[
-                Field(name="F", lsb=0, width=8, reset=0xFF, sw_access=AccessType.RW, source=_prov()),
-            ]),
+            Register(
+                name="R",
+                offset=0x0,
+                source=_prov(),
+                fields=[
+                    Field(name="F", lsb=0, width=8, reset=0xFF, sw_access=AccessType.RW, source=_prov()),
+                ],
+            ),
         ],
     )
     c1 = emit_document(parse_tapeout(emit_ip(snap, top="dma")))
@@ -481,7 +509,9 @@ def test_zero_offset_register():
 
 
 def test_wide_field():
-    doc = parse_tapeout("tapeout 1\nip dma\n\nregister R offset 0x0 width 64\n  field DATA [63:0] reset 0xdeadbeefcafebabe sw rw\n")
+    doc = parse_tapeout(
+        "tapeout 1\nip dma\n\nregister R offset 0x0 width 64\n  field DATA [63:0] reset 0xdeadbeefcafebabe sw rw\n"
+    )
     assert doc.ip.registers[0].width == 64
     assert doc.ip.registers[0].fields[0].width == 64
     assert doc.ip.registers[0].fields[0].reset == 0xDEADBEEFCAFEBABE
@@ -493,9 +523,22 @@ def test_escaped_chars_in_strings():
 
 
 def test_provenance_with_colon_not_truncated():
-    reg = Register(name="R", offset=0, block_path="b", source=Provenance(artifact="weird:123", line=None, extractor="x"), fields=[
-        Field(name="F", lsb=0, width=1, reset=0, sw_access=AccessType.RW, source=Provenance(artifact="weird:123", line=None, extractor="x")),
-    ])
+    reg = Register(
+        name="R",
+        offset=0,
+        block_path="b",
+        source=Provenance(artifact="weird:123", line=None, extractor="x"),
+        fields=[
+            Field(
+                name="F",
+                lsb=0,
+                width=1,
+                reset=0,
+                sw_access=AccessType.RW,
+                source=Provenance(artifact="weird:123", line=None, extractor="x"),
+            ),
+        ],
+    )
     back = parse_tapeout(emit_soc(SocSnapshot(registers=[reg]), name="s")).soc.registers[0]
     assert back.source.artifact == "weird:123"
     assert back.source.line is None
@@ -512,8 +555,13 @@ def test_connection_in_soc_parses():
 
 def test_field_hw_access_survives():
     reg = Register(
-        name="CTRL", offset=0x0, block_path="blk", source=_prov(),
-        fields=[Field(name="EN", lsb=0, width=1, reset=0, sw_access=AccessType.RO, hw_access=AccessType.WO, source=_prov())],
+        name="CTRL",
+        offset=0x0,
+        block_path="blk",
+        source=_prov(),
+        fields=[
+            Field(name="EN", lsb=0, width=1, reset=0, sw_access=AccessType.RO, hw_access=AccessType.WO, source=_prov())
+        ],
     )
     doc = parse_tapeout(emit_soc(SocSnapshot(registers=[reg]), name="soc"))
     back_field = doc.soc.registers[0].fields[0]
@@ -522,9 +570,7 @@ def test_field_hw_access_survives():
 
 
 def test_assertion_separator_in_value_raises():
-    soc = SocSnapshot(
-        assertions=[AssertionRef(name="a", expected_values={"mode": "one,two"}, source=_prov())]
-    )
+    soc = SocSnapshot(assertions=[AssertionRef(name="a", expected_values={"mode": "one,two"}, source=_prov())])
     with pytest.raises(ValueError):
         emit_soc(soc, name="s")
 
@@ -610,7 +656,14 @@ def test_bus_interface_roundtrip():
     snap = IpSnapshot(
         name="periph",
         bus_interfaces=[
-            BusInterface(name="axi_s", protocol="axi4_lite", direction=BusDirection.SLAVE, base=0x40001000, size=0x1000, source=_prov()),
+            BusInterface(
+                name="axi_s",
+                protocol="axi4_lite",
+                direction=BusDirection.SLAVE,
+                base=0x40001000,
+                size=0x1000,
+                source=_prov(),
+            ),
             BusInterface(name="apb_m", protocol="apb", direction=BusDirection.MASTER, source=_prov()),
         ],
         ports=[
@@ -933,9 +986,7 @@ def test_mode_when_junk_expression_fails():
     with pytest.raises(TofParseError):
         parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK != 0x0\n")
     with pytest.raises(TofParseError, match="only one when"):
-        parse_tapeout(
-            "tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK = 0x1 when field:CONTROL.EN = 0x1\n"
-        )
+        parse_tapeout("tapeout 1\nip dma\n\nmode SECURE when field:CONTROL.LOCK = 0x1 when field:CONTROL.EN = 0x1\n")
 
 
 def test_mode_without_when_roundtrip():
@@ -970,9 +1021,7 @@ alias field:CTRL.SHADOW of field:CTRL.EN
     c1 = emit_document(doc)
     doc2 = parse_tapeout(c1)
     assert doc2.ip.registers[0].get_field("SHADOW").alias_of == "CTRL.EN"
-    assert any(
-        b.source.name.endswith("SHADOW") and b.target.name.endswith("EN") for b in doc2.binds
-    )
+    assert any(b.source.name.endswith("SHADOW") and b.target.name.endswith("EN") for b in doc2.binds)
     assert emit_document(doc2) == c1
 
 
@@ -1061,8 +1110,20 @@ def test_bind_bus_node_kind():
 
 def test_bind_new_node_kinds_parse():
     kinds = (
-        "protocol", "mode", "fileset", "block", "file",
-        "claim", "evidence", "attempt", "event", "wave", "ticket", "cluster", "focus", "object",
+        "protocol",
+        "mode",
+        "fileset",
+        "block",
+        "file",
+        "claim",
+        "evidence",
+        "attempt",
+        "event",
+        "wave",
+        "ticket",
+        "cluster",
+        "focus",
+        "object",
     )
     for kind in kinds:
         doc = parse_tapeout(f"tapeout 1\nip dma\n\nbind {kind}:a -> {kind}:b\n")
@@ -1219,7 +1280,7 @@ def test_finding_omits_status():
     doc = parse_tapeout('tapeout 1\nip dma\n\nfinding REG-001 blocking "reset changed"\n')
     assert doc.findings[0].severity == FindingSeverity.BLOCKING
     line = emit_finding(doc.findings[0])
-    assert line.startswith('finding REG-001 blocking')
+    assert line.startswith("finding REG-001 blocking")
     assert "proposed" not in line
     assert "confirmed" not in line
 
@@ -1323,13 +1384,9 @@ def test_ticket_lined_cite_parses():
 def test_claim_supported_without_evidence_raises():
     """Real lock: supported/refuted without evidence ids is illegal. Ticket blame is not evidence."""
     with pytest.raises(TofParseError, match="requires evidence"):
-        parse_tapeout(
-            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity supported\n"
-        )
+        parse_tapeout("tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity supported\n")
     with pytest.raises(TofParseError, match="requires evidence"):
-        parse_tapeout(
-            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity refuted\n"
-        )
+        parse_tapeout("tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity refuted\n")
 
 
 def test_ticket_without_claim_cannot_emit_supported():
@@ -1380,10 +1437,7 @@ def test_claim_and_evidence_parse():
 
 
 def test_evidence_wave_cite_is_not_path_line():
-    text = (
-        "tapeout 1\nfail t.a\n\n"
-        "evidence e1 provenance deterministic_observation cite wave dut.result_o time 75000\n"
-    )
+    text = "tapeout 1\nfail t.a\n\nevidence e1 provenance deterministic_observation cite wave dut.result_o time 75000\n"
     doc = parse_tapeout(text)
     assert doc.evidence[0].wave_signal == "dut.result_o"
     assert doc.evidence[0].wave_time == 75000
@@ -1392,16 +1446,12 @@ def test_evidence_wave_cite_is_not_path_line():
 
 def test_evidence_lineless_cite_raises():
     with pytest.raises(TofParseError, match="path:line"):
-        parse_tapeout(
-            "tapeout 1\nfail t.a\n\nevidence e1 provenance deterministic_observation cite sim.log\n"
-        )
+        parse_tapeout("tapeout 1\nfail t.a\n\nevidence e1 provenance deterministic_observation cite sim.log\n")
 
 
 def test_unknown_validity_raises():
     with pytest.raises(TofParseError, match="unknown validity"):
-        parse_tapeout(
-            "tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity nope\n"
-        )
+        parse_tapeout("tapeout 1\nfail t.a\n\nclaim c1 subject s predicate p value v validity nope\n")
 
 
 def test_hyphenated_ids_are_barewords_and_quoted_ids_fail():

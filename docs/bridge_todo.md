@@ -65,9 +65,16 @@ evidence e-div provenance deterministic_observation cite wave stall_tb.u_dut.rda
 ```
 
 ```python
-parsed = parse_cite(ev.citation)                      # CiteKind.WAVE, time=25, time_hi=35
-EvidenceFact(evidence_id=ev.evidence_id, provenance=ev.provenance.value, cite="",  # emitter rebuilds from the wave fields
-             note=ev.note, wave_signal=parsed.signal, wave_time=parsed.time, wave_time_hi=parsed.time_hi)
+parsed = parse_cite(ev.citation)  # CiteKind.WAVE, time=25, time_hi=35
+EvidenceFact(
+    evidence_id=ev.evidence_id,
+    provenance=ev.provenance.value,
+    cite="",  # emitter rebuilds from the wave fields
+    note=ev.note,
+    wave_signal=parsed.signal,
+    wave_time=parsed.time,
+    wave_time_hi=parsed.time_hi,
+)
 ```
 
 Read side (`kernel_from_tapeout`): when `fact.wave_time_hi is not None`, the product cite is
@@ -120,11 +127,16 @@ bind synth:ibex_counter -> opendb:ibex_counter relation lowered_to producer open
 ```
 
 ```python
-Bind(source=_node(m.src), target=_node(m.dst),
-     relation={"heuristic_match": "heuristically_matches"}.get(m.relation, m.relation),
-     trust={"exact": BindTrust.EXACT, "confirmed": BindTrust.CONFIRMED}.get(m.confidence, BindTrust.PROPOSED),
-     producer=m.producer or None, valid_from=m.valid_from or None, valid_until=m.valid_until or None,
-     evidence_ids=list(m.evidence_ids))
+Bind(
+    source=_node(m.src),
+    target=_node(m.dst),
+    relation={"heuristic_match": "heuristically_matches"}.get(m.relation, m.relation),
+    trust={"exact": BindTrust.EXACT, "confirmed": BindTrust.CONFIRMED}.get(m.confidence, BindTrust.PROPOSED),
+    producer=m.producer or None,
+    valid_from=m.valid_from or None,
+    valid_until=m.valid_until or None,
+    evidence_ids=list(m.evidence_ids),
+)
 ```
 
 `valid_from` today is `Revision.identity()`:

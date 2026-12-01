@@ -71,20 +71,48 @@ _EVENT_SEVERITY = frozenset({"error", "fatal", "warning"})
 _FAIL_STAGE = frozenset({"compile", "elab", "sim"})
 _BLAME_KIND = frozenset({"rtl", "tb", "env", "insufficient_evidence"})
 _TICKET_OWNER = frozenset({"design", "dv", "infra"})
-_FAIL_STATEMENTS = frozenset({
-    "event", "wave", "ticket", "cluster", "file", "fileset", "ext", "finding", "bind",
-    "claim", "evidence", "coverage", "regview", "omitted",
-})
+_FAIL_STATEMENTS = frozenset(
+    {
+        "event",
+        "wave",
+        "ticket",
+        "cluster",
+        "file",
+        "fileset",
+        "ext",
+        "finding",
+        "bind",
+        "claim",
+        "evidence",
+        "coverage",
+        "regview",
+        "omitted",
+    }
+)
 _TRUST_TIERS = frozenset(t.value for t in BindTrust)
 # Node kinds whose ids are evidence: a claim/bind/parent reference must resolve to one of these or to `omitted`.
 _EVIDENCE_KINDS = frozenset({"evidence", "coverage", "regview"})
-_VALIDITY = frozenset({
-    "supported", "refuted", "inconclusive", "stale", "conflicted",
-    "unresolved", "insufficient_evidence", "blocked_by_policy", "unavailable_capability",
-})
-_PROVENANCE = frozenset({
-    "deterministic_observation", "human_assertion", "agent_inference", "derived_analysis",
-})
+_VALIDITY = frozenset(
+    {
+        "supported",
+        "refuted",
+        "inconclusive",
+        "stale",
+        "conflicted",
+        "unresolved",
+        "insufficient_evidence",
+        "blocked_by_policy",
+        "unavailable_capability",
+    }
+)
+_PROVENANCE = frozenset(
+    {
+        "deterministic_observation",
+        "human_assertion",
+        "agent_inference",
+        "derived_analysis",
+    }
+)
 
 
 class TofParseError(ValueError):
@@ -158,7 +186,7 @@ def _lex(line_no: int, raw: str) -> list[str]:
 
 def _unquote(token: str) -> str:
     if token.startswith("\0STR\0"):
-        return token[len("\0STR\0"):]
+        return token[len("\0STR\0") :]
     return token
 
 
@@ -260,7 +288,6 @@ def _split_source(line_no: int, tokens: list[str]) -> tuple[list[str], list[Prov
 
 
 class TofParser:
-
     def __init__(self, text: str) -> None:
         self._lines = text.splitlines()
         self._doc: TapeoutDocument | None = None
@@ -386,13 +413,11 @@ class TofParser:
                 f"{who} references evidence id '{ident}' that is neither declared nor listed as omitted",
             )
 
-    def _parse_header(self) -> tuple[
-        int, str, str | None, str | None, str | None, str | None, str | None, str | None, int
-    ]:
+    def _parse_header(
+        self,
+    ) -> tuple[int, str, str | None, str | None, str | None, str | None, str | None, str | None, int]:
         idx = 0
-        while idx < len(self._lines) and (
-            not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")
-        ):
+        while idx < len(self._lines) and (not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")):
             idx += 1
         if idx >= len(self._lines):
             raise TofParseError(1, "empty document (missing 'tapeout <version>' header)")
@@ -405,9 +430,7 @@ class TofParser:
             raise TofParseError(line_no, f"unsupported format version {version}")
         idx += 1
 
-        while idx < len(self._lines) and (
-            not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")
-        ):
+        while idx < len(self._lines) and (not self._lines[idx].strip() or self._lines[idx].lstrip().startswith("#")):
             idx += 1
         if idx >= len(self._lines):
             raise TofParseError(line_no, "missing subject line (ip/soc/fail) after header")
@@ -522,7 +545,9 @@ class TofParser:
         if ip is None:
             raise TofParseError(line_no, "bus statement is only valid in an ip document")
         ip.bus_interfaces.append(
-            BusInterface(name=name, protocol=protocol, direction=direction, base=base, size=size, source=self._prov(sources))
+            BusInterface(
+                name=name, protocol=protocol, direction=direction, base=base, size=size, source=self._prov(sources)
+            )
         )
 
     def _parse_port(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -687,9 +712,7 @@ class TofParser:
                 irq = _parse_int(line_no, t.next())
             else:
                 raise TofParseError(line_no, f"unexpected interrupt attribute '{attr}'")
-        irq_obj = Interrupt(
-            name=name, width=width, destination=dest, cpu_irq=irq, source=self._prov(sources)
-        )
+        irq_obj = Interrupt(name=name, width=width, destination=dest, cpu_irq=irq, source=self._prov(sources))
         if ip is None:
             raise TofParseError(line_no, "interrupt statement is only valid in an ip document")
         ip.interrupts.append(irq_obj)
@@ -768,8 +791,8 @@ class TofParser:
                     instance_name=inst_name,
                     connection_style=style,
                     source=self._prov(sources),
+                )
             )
-        )
 
     def _parse_connection(self, line_no, tokens, sources, ip, soc, binds, findings):
         if len(tokens) < 2:
@@ -842,9 +865,7 @@ class TofParser:
         t.expect("irq")
         irq = _parse_int(line_no, t.next())
         if soc is not None:
-            soc.interrupt_map.append(
-                InterruptMapping(signal=signal, cpu_irq=irq, source=self._prov(sources))
-            )
+            soc.interrupt_map.append(InterruptMapping(signal=signal, cpu_irq=irq, source=self._prov(sources)))
 
     def _parse_region(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, tokens=tokens)
@@ -867,9 +888,7 @@ class TofParser:
             raise TofParseError(line_no, "region requires 'base' and 'size'")
         if soc is not None:
             soc.address_regions.append(
-                AddressRegion(
-                    name=name, base=base, size=size, owner=owner, source=self._prov(sources)
-                )
+                AddressRegion(name=name, base=base, size=size, owner=owner, source=self._prov(sources))
             )
 
     def _parse_vplan(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -961,9 +980,7 @@ class TofParser:
             else:
                 raise TofParseError(line_no, f"unexpected block attribute '{attr}'")
         _host(ip, soc).blocks.append(
-            RegisterBlock(
-                name=name, base=base, size=size, width=width, region=region, source=self._prov(sources)
-            )
+            RegisterBlock(name=name, base=base, size=size, width=width, region=region, source=self._prov(sources))
         )
 
     def _parse_fileset(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -1035,9 +1052,7 @@ class TofParser:
             else:
                 raise TofParseError(line_no, f"unexpected timing attribute '{attr}'")
         _host(ip, soc).timings.append(
-            PortTiming(
-                port=port, clock=clock, delay=delay, edge=edge, kind=kind, source=self._prov(sources)
-            )
+            PortTiming(port=port, clock=clock, delay=delay, edge=edge, kind=kind, source=self._prov(sources))
         )
 
     def _parse_mode(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -1080,9 +1095,7 @@ class TofParser:
                 mode = _unquote(t.next())
             else:
                 raise TofParseError(line_no, f"unexpected access attribute '{attr}'")
-        _host(ip, soc).field_accesses.append(
-            FieldAccess(field=field, sw=sw, mode=mode, source=self._prov(sources))
-        )
+        _host(ip, soc).field_accesses.append(FieldAccess(field=field, sw=sw, mode=mode, source=self._prov(sources)))
 
     def _parse_alias(self, line_no, tokens, sources, ip, soc, binds, findings):
         t = _Tokens(line_no, tokens=tokens)
@@ -1239,9 +1252,7 @@ class TofParser:
                 signature = _unquote(t.next())
             else:
                 raise TofParseError(line_no, f"unexpected cluster attribute '{attr}'")
-        fail.clusters.append(
-            Cluster(id=cluster_id, count=count, signature=signature, source=self._prov(sources))
-        )
+        fail.clusters.append(Cluster(id=cluster_id, count=count, signature=signature, source=self._prov(sources)))
 
     def _parse_bind(self, line_no, tokens, sources, ip, soc, binds, findings):
         if "->" not in tokens:
@@ -1254,7 +1265,7 @@ class TofParser:
         relation = value = confidence = producer = valid_from = valid_until = None
         trust = BindTrust.CONFIRMED
         evidence_ids: list[str] = []
-        t = _Tokens(line_no, tokens=tokens[arrow + 2:])
+        t = _Tokens(line_no, tokens=tokens[arrow + 2 :])
         while t.peek() is not None:
             attr = t.next()
             if attr == "relation":

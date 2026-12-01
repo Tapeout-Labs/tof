@@ -260,7 +260,12 @@ def test_malformed_wave_window_raises(span, message):
 def test_wave_window_model_rejects_hi_below_lo():
     with pytest.raises(ValueError, match="hi < lo"):
         EvidenceFact(
-            evidence_id="e1", provenance="deterministic_observation", cite="x", wave_signal="q", wave_time=35, wave_time_hi=25
+            evidence_id="e1",
+            provenance="deterministic_observation",
+            cite="x",
+            wave_signal="q",
+            wave_time=35,
+            wave_time_hi=25,
         )
 
 
@@ -272,10 +277,14 @@ def test_evidence_parent_chain_roundtrips():
         FAIL_HDR
         + "evidence e-div provenance deterministic_observation cite wave dut.q time 25-35\n"
         + "evidence e-wave provenance deterministic_observation cite inject.sv:40 parent e-div\n"
-        + "evidence e-det provenance deterministic_observation cite tb.sv:31 parent e-wave note \"detection site, not owner\"\n"
+        + 'evidence e-det provenance deterministic_observation cite tb.sv:31 parent e-wave note "detection site, not owner"\n'
     )
     doc = parse_tapeout(text)
-    assert [(e.evidence_id, e.parent) for e in doc.evidence] == [("e-div", None), ("e-wave", "e-div"), ("e-det", "e-wave")]
+    assert [(e.evidence_id, e.parent) for e in doc.evidence] == [
+        ("e-div", None),
+        ("e-wave", "e-div"),
+        ("e-det", "e-wave"),
+    ]
     assert emit_document(doc) == text
 
 
@@ -287,7 +296,9 @@ def test_claim_referencing_undeclared_evidence_raises():
 
 def test_evidence_parent_undeclared_raises():
     with pytest.raises(TofParseError, match="evidence e-wave parent references evidence id 'e-div'"):
-        parse_tapeout(FAIL_HDR + "evidence e-wave provenance deterministic_observation cite inject.sv:40 parent e-div\n")
+        parse_tapeout(
+            FAIL_HDR + "evidence e-wave provenance deterministic_observation cite inject.sv:40 parent e-div\n"
+        )
 
 
 def test_evidence_cannot_be_its_own_parent():
@@ -368,8 +379,16 @@ def test_dangling_cites_still_fail():
 
 def test_bind_relation_vocabulary_roundtrips():
     expected = {
-        "exact", "derived_from", "lowered_to", "split_into", "merged_from", "replicated_as",
-        "optimized_into", "aliases", "heuristically_matches", "member_of",
+        "exact",
+        "derived_from",
+        "lowered_to",
+        "split_into",
+        "merged_from",
+        "replicated_as",
+        "optimized_into",
+        "aliases",
+        "heuristically_matches",
+        "member_of",
     }
     assert MAPPING_RELATIONS == frozenset(expected)
     for relation in sorted(expected):
@@ -393,8 +412,7 @@ def test_bind_full_provenance_literal_roundtrip():
     )
     text = (
         "tapeout 1\nsoc ibex\n\n"
-        "evidence identity-1-yosys-src provenance deterministic_observation cite ibex_counter.sv:76\n"
-        + line + "\n"
+        "evidence identity-1-yosys-src provenance deterministic_observation cite ibex_counter.sv:76\n" + line + "\n"
     )
     doc = parse_tapeout(text)
     bind = doc.binds[0]
@@ -457,7 +475,12 @@ def test_coverage_literal_roundtrip():
     doc = parse_tapeout(FAIL_HDR + line + "\n")
     cov = doc.coverage[0]
     assert (cov.coverage_id, cov.tool, cov.version, cov.testbench, cov.seed, cov.revision) == (
-        "cov-ez", "verilator", "5.050", "testbench_ez.v", "0", "0836050971b3",
+        "cov-ez",
+        "verilator",
+        "5.050",
+        "testbench_ez.v",
+        "0",
+        "0836050971b3",
     )
     assert cov.file == "picorv32.v"
     assert [(m.kind, m.hit, m.total) for m in cov.metrics] == [("line", 47, 156)]
@@ -511,7 +534,9 @@ def test_coverage_model_rejects_bad_metric_and_digest():
             source=Provenance(artifact="coverage.dat", line=1, extractor="t"),
         )
     with pytest.raises(ValueError, match="path:line"):
-        CoverageFact(coverage_id="c", tool="verilator", file="a.v", source=Provenance(artifact="coverage.dat", extractor="t"))
+        CoverageFact(
+            coverage_id="c", tool="verilator", file="a.v", source=Provenance(artifact="coverage.dat", extractor="t")
+        )
 
 
 # --------------------------------------------------------------------------- regview
@@ -523,10 +548,21 @@ def test_regview_literal_roundtrip_minimal_and_full():
     doc = parse_tapeout(FAIL_HDR + minimal + "\n" + full + "\n")
     r1, r2 = doc.regviews
     assert (r1.view, r1.golden, r1.register_ref, r1.field_ref, r1.offset, r1.bit, r1.access) == (
-        "rdl", False, "CTRL", None, 0x10, None, None,
+        "rdl",
+        False,
+        "CTRL",
+        None,
+        0x10,
+        None,
+        None,
     )
     assert (r2.view, r2.register_ref, r2.field_ref, r2.offset, r2.bit, r2.access.value) == (
-        "firmware", "CTRL", "EN", 0x14, 1, "write",
+        "firmware",
+        "CTRL",
+        "EN",
+        0x14,
+        1,
+        "write",
     )
     assert [str(s) for s in r2.sources] == ["fw.c:12", "fw.c:7"]
     assert emit_document(doc) == FAIL_HDR + minimal + "\n" + full + "\n"
@@ -588,7 +624,10 @@ def test_unknown_facet_survives_roundtrip_in_fail_document():
     doc = parse_tapeout(text)
     facets = {(e.vendor, e.key): e.value for e in doc.fail.extensions}
     assert facets[("verilator", "coverage.testbench")] == "upstream"
-    assert facets[("verilator", "coverage.dat_sha256")] == "d87be62cfc99d6f5ebe92d57e0e61d9d9a5e2b7b5797ae95a19ccd66e16eae07"
+    assert (
+        facets[("verilator", "coverage.dat_sha256")]
+        == "d87be62cfc99d6f5ebe92d57e0e61d9d9a5e2b7b5797ae95a19ccd66e16eae07"
+    )
     assert facets[("acme", "nobody.knows.this")] == 42
     emitted = emit_document(doc)
     assert "ext vendor acme key nobody.knows.this value 42\n" in emitted
