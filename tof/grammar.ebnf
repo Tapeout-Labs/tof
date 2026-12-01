@@ -41,6 +41,7 @@ fail_statement = event_stmt
                | coverage_stmt
                | regview_stmt
                | omitted_stmt
+               | debug_stmt
                | COMMENT
                | BLANK ;
 
@@ -83,6 +84,9 @@ statement      = module_stmt
                | coverage_stmt
                | regview_stmt
                | omitted_stmt
+               | design_stmt
+               | run_stmt
+               | measure_stmt
                | COMMENT
                | BLANK ;
 
@@ -269,8 +273,18 @@ bind_stmt      = "bind" , WS , node_ref , WS , "->" , WS , node_ref ,
                  [ WS , "producer" , WS , atom ] ,
                  [ WS , "valid_from" , WS , atom ] ,
                  [ WS , "valid_until" , WS , atom ] ,
+                 [ WS , "method" , WS , mapping_method ] ,
+                 [ WS , "run" , WS , ref_id ] ,
+                 [ WS , "observed" , WS , span ] ,
                  { WS , "evidence" , WS , ref_id } ,
-                 [ src ] , NL ;
+                 [ src ] , NL ,
+                 { ambiguous_row } ;
+
+(* A cross-representation mapping (RTL flop <-> gate flop) is a bind with `method`. Such a bind requires `relation`
+   and holds `confidence` to [0,1]; `observed` (the tick interval the mapping was checked over) requires `run`.
+   `ambiguous` rows list targets still in contention; a bind that has them must be trust `proposed`. *)
+mapping_method = "name" | "metadata" | "fingerprint" | "explicit" ;
+ambiguous_row  = CHILD_INDENT , "ambiguous" , WS , node_ref , [ WS , "confidence" , WS , FLOAT ] , NL ;
 
 relation_token = "exact" | "derived_from" | "lowered_to" | "split_into" | "merged_from"
                | "replicated_as" | "optimized_into" | "aliases" | "heuristically_matches"
@@ -304,9 +318,13 @@ event_stmt     = "event" , WS , event_severity ,
 
 event_severity = "error" | "fatal" | "warning" ;
 
+(* `run` names the capture the sample came from; `phase pre` samples strictly before `time` (the pre-edge value).
+   Both are optional so documents written before runs existed keep their meaning. *)
 wave_stmt      = "wave" , WS , signal_ref ,
                  WS , "time" , WS , INTEGER ,
                  WS , "value" , WS , atom ,
+                 [ WS , "run" , WS , ref_id ] ,
+                 [ WS , "phase" , WS , phase ] ,
                  [ src ] , NL ;
 
 (* Hierarchical signal name as the waveform names it (`stall_tb.u_dut.rdata_o`, `gen[0].q`). Quote when it holds whitespace or '"'. *)
@@ -372,13 +390,15 @@ claim_stmt     = "claim" , WS , ref_id , WS , "subject" , WS , atom ,
    (first divergence -> source -> detection site). It must resolve like a claim's evidence id. *)
 evidence_stmt  = "evidence" , WS , ref_id , WS , "provenance" , WS , provenance_token ,
                  WS , "cite" , WS , cite_ref ,
+                 [ WS , "run" , WS , ref_id ] ,
                  [ WS , "parent" , WS , ref_id ] ,
                  [ WS , "note" , WS , quoted_string ] , NL ;
 
 (* A wave cite is a signal at one time or over a closed window lo-hi (lo <= hi). Times are
    decimal on the run's time base; never `artifact=signal, line=time`. *)
 cite_ref       = path , ":" , NONZERO_INTEGER
-               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER , [ "-" , INTEGER ] ;
+               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER , [ "-" , INTEGER ]
+               | "wave" , WS , signal_ref , WS , "time" , WS , INTEGER , WS , "phase" , WS , phase ;
 
 validity_token = "supported" | "refuted" | "inconclusive" | "stale" | "conflicted"
                | "unresolved" | "insufficient_evidence" | "blocked_by_policy"
@@ -426,6 +446,217 @@ regview_stmt   = "regview" , WS , ref_id , WS , "view" , WS , identifier ,
    is neither declared nor omitted. *)
 omitted_stmt   = "omitted" , WS , node_ref , WS , "reason" , WS , atom ,
                  [ WS , "classification" , WS , atom ] , NL ;
+
+(* ------------------------------------------------------------------ *)
+(* Simulation-debug evidence (additive; `tapeout 1`)                   *)
+(* ------------------------------------------------------------------ *)
+
+(* Rows a causal debugging engine produces, carried as evidence. TOF checks their shape and internal consistency;
+   it never reads a waveform or elaborates RTL. Optional fields appear in the order written here; a repeated or
+   reordered field fails. Each row takes at most one `@ path:line` cite. Child rows are indented exactly two spaces
+   and attach to the statement directly above them (comments and blank lines may sit between).
+   design/run/measure are valid in ip, soc and fail bodies; the rest only in fail bodies.
+   Every analysis row id is an evidence id: claims, binds and parents may cite it. run/design ids are not evidence. *)
+debug_stmt     = design_stmt | run_stmt | diverge_stmt | trace_stmt | driver_stmt | noload_stmt | xclass_stmt
+               | memread_stmt | memwrite_stmt | sdfcheck_stmt | sdfarc_stmt | query_stmt | measure_stmt ;
+
+(* Ticks are raw timestamps in the run's `timescale` units, never clock cycles. `pre` T is strictly before the edge
+   at T and orders before `at` T. *)
+phase          = "at" | "pre" ;
+edge           = "posedge" | "negedge" ;
+tick           = INTEGER ;
+span           = INTEGER , "-" , INTEGER ;                         (* lo-hi, lo <= hi *)
+slice          = "slice" , WS , bitrange ;                         (* [msb:lsb], msb >= lsb *)
+(* Four-state, MSB first, one character per bit, width == slice width when a slice is given. `missing` (no sample)
+   is distinct from x. *)
+fstate         = ( "0" | "1" | "x" | "z" ) , { "0" | "1" | "x" | "z" } | "missing" ;
+bits           = ( "0" | "1" ) , { "0" | "1" } ;
+decimal        = [ "-" ] , DIGIT , { DIGIT } , [ "." , DIGIT , { DIGIT } ] , [ ( "e" | "E" ) , [ "+" | "-" ] , DIGIT , { DIGIT } ] ;
+artifact_ref   = path , WS , "sha256" , WS , SHA256_HEX ;
+pairs          = pair_name , "=" , pair_value , { "," , pair_name , "=" , pair_value } ;
+CHILD_INDENT   = "  " ;
+
+(* Absent `status` means the producer did not report completeness; it is never read as ok. partial/unsupported
+   require `reason`; `truncated <total>` requires `status partial` and total > rows listed. *)
+completeness   = [ WS , "status" , WS , ( "ok" | "partial" | "unsupported" ) ] ,
+                 [ WS , "reason" , WS , atom ] ,
+                 [ WS , "truncated" , WS , INTEGER ] ;
+
+design_stmt    = "design" , WS , ref_id , WS , "view" , WS , ( "rtl" | "netlist" ) , WS , "top" , WS , identifier ,
+                 WS , "artifact" , WS , artifact_ref , { WS , "artifact" , WS , artifact_ref } ,
+                 { WS , "define" , WS , define_token } ,
+                 { WS , "incdir" , WS , path } ,
+                 { WS , "celllib" , WS , artifact_ref } ,                 (* netlist requires >= 1 celllib *)
+                 [ cited_src ] , NL ;
+define_token   = identifier , [ "=" , define_value ] ;
+
+(* `timescale` is an IEEE 1364 $timescale unit without the space; `window` is the capture's own bounds in ticks. *)
+run_stmt       = "run" , WS , ref_id , WS , "capture" , WS , artifact_ref ,
+                 WS , "format" , WS , ( "vcd" | "fst" | "ghw" ) ,
+                 WS , "timescale" , WS , ( "1" | "10" | "100" ) , ( "s" | "ms" | "us" | "ns" | "ps" | "fs" ) ,
+                 [ WS , "window" , WS , span ] ,
+                 [ WS , "scope" , WS , signal_ref ] ,
+                 [ WS , "simulator" , WS , atom ] ,
+                 [ WS , "version" , WS , atom ] ,                     (* requires simulator *)
+                 [ WS , "seed" , WS , atom ] ,
+                 [ WS , "design" , WS , ref_id ] ,                    (* a design id or an omitted design:<id> row *)
+                 [ cited_src ] , NL ;
+
+(* First divergence between two runs, or the coverage over which none was found.
+   differs: signal, a_value != b_value; align tick needs tick inside window; align handshake needs a_tick, b_tick,
+   transfer. identical/partial: no tick or values; partial needs reason; identical needs full coverage (no `only`
+   rows, status not partial/unsupported, and window == a_bounds == b_bounds for tick or a_events == b_events for
+   handshake). align tick requires window inside both bounds; align handshake forbids window and requires events. *)
+diverge_stmt   = "diverge" , WS , ref_id , WS , "a" , WS , ref_id , WS , "b" , WS , ref_id ,
+                 WS , "align" , WS , ( "tick" | "handshake" ) ,
+                 [ WS , "signal" , WS , signal_ref ] , [ WS , slice ] ,
+                 [ WS , "tick" , WS , tick ] ,
+                 [ WS , "a_tick" , WS , tick ] , [ WS , "b_tick" , WS , tick ] ,
+                 [ WS , "transfer" , WS , INTEGER ] ,
+                 [ WS , "a_events" , WS , INTEGER ] , [ WS , "b_events" , WS , INTEGER ] ,
+                 [ WS , "a_value" , WS , fstate ] , [ WS , "b_value" , WS , fstate ] ,
+                 WS , "result" , WS , ( "differs" | "identical" | "partial" ) ,
+                 [ WS , "window" , WS , span ] ,
+                 WS , "a_bounds" , WS , span , WS , "b_bounds" , WS , span ,
+                 WS , "signal_count" , WS , INTEGER ,                 (* >= 1 *)
+                 completeness , [ cited_src ] , NL ,
+                 { only_row } ;
+only_row       = CHILD_INDENT , "only" , WS , ( "a" | "b" ) , WS , signal_ref , [ cited_src ] , NL ;
+
+(* A backward trace. Its hops are driver rows linked by `parent`: the first hop names the trace (or a diverge row or
+   evidence), each later hop names the hop before it. A hop shares a driver/trace parent's run, is never sampled
+   later than it, and a parent chain never loops. In every run-scoped row, ticks and spans lie inside the run's
+   `window` when the run declares one. *)
+trace_stmt     = "trace" , WS , ref_id , WS , "run" , WS , ref_id , WS , "root" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "tick" , WS , tick , WS , "phase" , WS , phase ,
+                 WS , "boundary" , WS , ( "decision" | "mem" | "x" | "cdc" | "module" ) ,
+                 WS , "stop" , WS , identifier ,
+                 [ WS , "collapsed" , WS , INTEGER ] , [ WS , "budget" , WS , INTEGER ] ,
+                 completeness , [ cited_src ] , NL ,
+                 { candidate_row } ;
+candidate_row  = CHILD_INDENT , "candidate" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "tick" , WS , tick , WS , "phase" , WS , phase , [ cited_src ] , NL ;   (* not later than root *)
+
+(* One assignment explaining one sampled value. computed is required iff check=mismatch and must differ from value;
+   value missing requires check unchecked. Source kinds (assign, always_*, initial) require the @ cite; kind cell
+   requires cell, other kinds forbid cell/celltype/function; leaf kinds (const, primary_input, undriven, unresolved)
+   forbid inputs and guards. clock and edge go together. Inputs are sampled no later than the value. *)
+driver_stmt    = "driver" , WS , ref_id , WS , "run" , WS , ref_id , WS , "signal" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "tick" , WS , tick , WS , "phase" , WS , phase ,
+                 WS , "kind" , WS , driver_kind ,
+                 WS , "value" , WS , fstate ,
+                 WS , "check" , WS , value_check ,
+                 [ WS , "computed" , WS , fstate ] ,
+                 [ WS , "clock" , WS , signal_ref ] , [ WS , "edge" , WS , edge ] ,
+                 [ WS , "branch" , WS , quoted_string ] ,
+                 [ WS , "dropped" , WS , INTEGER ] ,                  (* inactive drivers not listed *)
+                 [ WS , "cell" , WS , atom ] , [ WS , "celltype" , WS , atom ] , [ WS , "function" , WS , quoted_string ] ,
+                 [ WS , "parent" , WS , ref_id ] ,
+                 completeness ,
+                 [ WS , "end_line" , WS , INTEGER ] ,                 (* >= the cite line *)
+                 [ cited_src ] , NL ,
+                 { input_row } , { guard_row } ;
+driver_kind    = "assign" | "always_ff" | "always_comb" | "always_latch" | "initial" | "port" | "cell"
+               | "const" | "primary_input" | "undriven" | "unresolved" ;
+value_check    = "ok" | "mismatch" | "unchecked" ;
+input_row      = CHILD_INDENT , "input" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "role" , WS , ( "data" | "select" | "clock" | "reset" | "enable" | "set" | "scan" ) ,
+                 WS , "value" , WS , fstate , WS , "tick" , WS , tick , WS , "phase" , WS , phase , [ cited_src ] , NL ;
+(* Guards are in source order: indices strictly increase. `unknown` is an X-valued condition, never false. *)
+guard_row      = CHILD_INDENT , "guard" , WS , INTEGER , WS , "text" , WS , quoted_string ,
+                 WS , "truth" , WS , ( "true" | "false" | "unknown" ) , [ cited_src ] , NL ;
+
+(* Why `signal` did not load at the opportunity edge. failed+passed+unknown == total; failed+unknown >= 1;
+   distance == failed when unknown == 0 and is absent otherwise; blocking needs failed >= 1 and names the first
+   listed false guard. Untruncated guard rows must match the counts exactly. site resolves to a driver or evidence. *)
+noload_stmt    = "noload" , WS , ref_id , WS , "run" , WS , ref_id , WS , "signal" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "site" , WS , ref_id , WS , "edge_tick" , WS , tick ,
+                 [ WS , "clock" , WS , signal_ref ] , [ WS , "edge" , WS , edge ] ,
+                 WS , "failed" , WS , INTEGER , WS , "passed" , WS , INTEGER ,
+                 WS , "unknown" , WS , INTEGER , WS , "total" , WS , INTEGER ,
+                 [ WS , "distance" , WS , INTEGER ] , [ WS , "blocking" , WS , INTEGER ] ,
+                 completeness , [ cited_src ] , NL ,
+                 { guard_row } ;
+
+(* Per-bit X classification. bit lies inside slice. proven iff false_x_pessimism; exactly two witnesses (ordinals 1
+   and 2, yielding different bits) iff real_x; unknown requires reason. *)
+xclass_stmt    = "xclass" , WS , ref_id , WS , "run" , WS , ref_id , WS , "signal" , WS , signal_ref , [ WS , slice ] ,
+                 WS , "bit" , WS , INTEGER , WS , "tick" , WS , tick , WS , "phase" , WS , phase ,
+                 WS , "class" , WS , ( "real_x" | "false_x_pessimism" | "unknown" ) ,
+                 [ WS , "proven" , WS , ( "0" | "1" ) ] ,
+                 [ WS , "cuts" , WS , INTEGER ] , [ WS , "nodes" , WS , INTEGER ] , [ WS , "vars" , WS , INTEGER ] ,
+                 [ WS , "seed" , WS , atom ] , [ WS , "limits" , WS , pairs ] ,
+                 completeness , [ cited_src ] , NL ,
+                 { witness_row } ;
+witness_row    = CHILD_INDENT , "witness" , WS , ( "1" | "2" ) , WS , "yields" , WS , ( "0" | "1" ) ,
+                 WS , "assign" , WS , pairs , [ cited_src ] , NL ;   (* pair values are bits *)
+
+(* accept <= tick. check ok requires rebuilt == recorded, mismatch requires them to differ; recorded missing or no
+   rebuilt requires check unchecked. *)
+memread_stmt   = "memread" , WS , ref_id , WS , "run" , WS , ref_id , WS , "signal" , WS , signal_ref ,
+                 WS , "tick" , WS , tick , WS , "phase" , WS , phase , WS , "accept" , WS , tick ,
+                 WS , "address" , WS , hex_number , WS , "latency" , WS , INTEGER ,
+                 [ WS , "rdw" , WS , ( "old" | "new" | "nochange" | "undefined" ) ] ,
+                 WS , "recorded" , WS , fstate , [ WS , "rebuilt" , WS , fstate ] ,
+                 WS , "check" , WS , value_check ,
+                 completeness , [ cited_src ] , NL ;
+
+(* One lane of a read. written requires port, edge_tick, address, data; unwritten forbids them and alias. Several rows
+   for one (read, lane) are allowed only if all are ambiguous. run equals the read's run; edge_tick <= read accept. *)
+memwrite_stmt  = "memwrite" , WS , ref_id , WS , "read" , WS , ref_id , WS , "run" , WS , ref_id ,
+                 WS , "lane" , WS , INTEGER , WS , "state" , WS , ( "written" | "unwritten" | "ambiguous" ) ,
+                 [ WS , "port" , WS , atom ] , [ WS , "edge_tick" , WS , tick ] ,
+                 [ WS , "address" , WS , hex_number ] , [ WS , "data" , WS , fstate ] ,
+                 [ WS , "alias" , WS , ( "yes" | "no" ) ] ,
+                 completeness , [ cited_src ] , NL ;
+
+(* slack == separation - limit exactly (decimal arithmetic); pass iff slack >= 0. unchecked requires reason and forbids
+   separation and slack: it is never a pass. width forbids ref_pin; the other checks require it. *)
+sdfcheck_stmt  = "sdfcheck" , WS , ref_id , WS , "run" , WS , ref_id ,
+                 WS , "check" , WS , ( "setup" | "hold" | "recovery" | "removal" | "width" ) ,
+                 WS , "instance" , WS , atom , WS , "pin" , WS , atom , [ WS , "ref_pin" , WS , atom ] ,
+                 WS , "ref_tick" , WS , tick , WS , "data_tick" , WS , tick ,
+                 [ WS , "separation" , WS , decimal ] , WS , "limit" , WS , decimal , [ WS , "slack" , WS , decimal ] ,
+                 timing_scope ,
+                 WS , "result" , WS , ( "pass" | "violation" | "unchecked" ) ,
+                 completeness , [ cited_src ] , NL ;
+timing_scope   = WS , "unit" , WS , ( "fs" | "ps" | "ns" | "us" | "ms" | "s" ) ,
+                 WS , "corner" , WS , ( "min" | "typ" | "max" ) ,
+                 WS , "sdf" , WS , artifact_ref ;
+(* out_tick >= in_tick. ok iff observed == delay; unchecked requires reason and forbids out_tick and observed. *)
+sdfarc_stmt    = "sdfarc" , WS , ref_id , WS , "run" , WS , ref_id , WS , "instance" , WS , atom ,
+                 WS , "from" , WS , atom , WS , "to" , WS , atom , [ WS , "edge" , WS , edge ] ,
+                 WS , "in_tick" , WS , tick , [ WS , "out_tick" , WS , tick ] ,
+                 WS , "delay" , WS , decimal , [ WS , "observed" , WS , decimal ] ,
+                 timing_scope ,
+                 WS , "result" , WS , value_check ,
+                 completeness , [ cited_src ] , NL ;
+
+(* match rows exclude count and transition rows. Match ticks strictly increase inside window; transitions start in
+   window with count >= 1; a violation's start <= deadline <= window hi; a pending obligation starts in window and
+   ends after window hi. clock and edge go together. *)
+query_stmt     = "query" , WS , ref_id , WS , "run" , WS , ref_id , WS , "expr" , WS , quoted_string ,
+                 WS , "window" , WS , span ,
+                 [ WS , "clock" , WS , signal_ref ] , [ WS , "edge" , WS , edge ] ,
+                 [ WS , "count" , WS , INTEGER ] , [ WS , "uncertain" , WS , ( "yes" | "no" ) ] ,
+                 completeness , [ cited_src ] , NL ,
+                 { match_row } , { transition_row } , { violation_row } , { pending_row } ;
+match_row      = CHILD_INDENT , "match" , WS , tick , WS , "value" , WS , fstate , [ cited_src ] , NL ;
+transition_row = CHILD_INDENT , "transition" , WS , atom , WS , atom , WS , "first" , WS , tick ,
+                 WS , "count" , WS , INTEGER , [ cited_src ] , NL ;
+violation_row  = CHILD_INDENT , "violation" , WS , "start" , WS , tick , WS , "deadline" , WS , tick , [ cited_src ] , NL ;
+pending_row    = CHILD_INDENT , "pending" , WS , "start" , WS , tick , WS , "deadline" , WS , tick , [ cited_src ] , NL ;
+
+(* One generic analog/physical observation. `kind` selects a key schema (see docs/format.md: analog.op,
+   analog.shift, ms.edge, layout.drc_cluster, sta.path, lvs.mismatch, pex.attribution); unregistered kinds are
+   x.<vendor>.<name> and their keys are carried unchecked. Fixed-unit keys carry the SI unit as a suffix
+   (`t_s`, `vgs_v`, `id_a`, `bbox_um`); a key may appear once and may not be a keyword of this statement. *)
+measure_stmt   = "measure" , WS , ref_id , WS , "kind" , WS , measure_kind , WS , "subject" , WS , atom ,
+                 [ WS , "run" , WS , ref_id ] , [ WS , "corner" , WS , atom ] ,
+                 { WS , identifier , WS , atom } ,
+                 { WS , "artifact" , WS , artifact_ref } ,
+                 completeness , [ cited_src ] , NL ;
+measure_kind   = identifier , "." , identifier , { "." , identifier } ;
 
 (* ------------------------------------------------------------------ *)
 (* Terminals                                                           *)
@@ -487,3 +718,6 @@ LETTER         = ? ASCII letter ? ;
 UPPER_LETTER   = ? ASCII uppercase letter ? ;
 DIGIT          = ? ASCII digit 0-9 ? ;
 HEX_DIGIT      = ? ASCII hex digit 0-9a-fA-F ? ;
+pair_name      = ? any character except space, tab, newline, '"', ',', '=' ? , { ? same ? } ;
+pair_value     = ? any character except space, tab, newline, '"', ',', '=' ? , { ? same ? } ;
+define_value   = ? any character except space, tab, newline, '"', ',' ? , { ? same ? } ;

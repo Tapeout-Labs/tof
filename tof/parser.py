@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pydantic import ValidationError
+
+from tof import rows as _rows
 from tof._text import TofParseError, _is_quoted, _lex, _Tokens, _unquote
 from tof.models import (
     MAPPING_RELATIONS,
@@ -10,6 +13,7 @@ from tof.models import (
     ArtifactDigest,
     AssertionRef,
     Bind,
+    BindCandidate,
     BindTrust,
     BusDirection,
     BusInterface,
@@ -20,6 +24,7 @@ from tof.models import (
     ConnectionStyle,
     CoverageFact,
     CoverageMetric,
+    DriverFact,
     Enumeration,
     EnumUsage,
     Event,
@@ -36,12 +41,15 @@ from tof.models import (
     InterruptMapping,
     IpInstance,
     IpSnapshot,
+    MappingMethod,
+    MemWriteFact,
     Mode,
     ModuleInstantiation,
     NodeKind,
     NodeRef,
     OmittedFact,
     Parameter,
+    Phase,
     Port,
     PortConnection,
     PortDirection,
@@ -62,9 +70,13 @@ from tof.models import (
     Ticket,
     TimingEdge,
     TimingKind,
+    TraceFact,
     TypedExtension,
     VerificationPlanItem,
     WaveSample,
+    check_bind_candidates,
+    literal_values,
+    phase_key,
     require_identifier,
 )
 
@@ -89,10 +101,9 @@ _FAIL_STATEMENTS = frozenset(
         "regview",
         "omitted",
     }
+    | set(_rows.SPEC_BY_KEYWORD)
 )
 _TRUST_TIERS = frozenset(t.value for t in BindTrust)
-# Node kinds whose ids are evidence: a claim/bind/parent reference must resolve to one of these or to `omitted`.
-_EVIDENCE_KINDS = frozenset({"evidence", "coverage", "regview"})
 _VALIDITY = frozenset(
     {
         "supported",
@@ -129,6 +140,47 @@ def _ref_id(line_no: int, token: str, label: str) -> str:
     if _is_quoted(token):
         raise TofParseError(line_no, f"{label} id must be a bareword, got quoted {_unquote(token)!r}")
     return token
+
+
+def _literal(line_no: int, token: str, alias, label: str) -> str:
+    raw = _unquote(token)
+    if raw not in literal_values(alias):
+        raise TofParseError(line_no, f"unknown {label} '{raw}'")
+    return raw
+
+
+def _phase(line_no: int, token: str) -> str:
+    return _literal(line_no, token, Phase, "phase")
+
+
+def _parse_cite(line_no: int, t: _Tokens) -> tuple[str, str | None, int | None, int | None, str | None]:
+    """`path:line`, or `wave <sig> time <t>[-<hi>] [phase at|pre]`. Returns the cite text and the wave fields."""
+    if t.peek() != "wave":
+        cite = _unquote(t.next())
+        if ":" not in cite:
+            raise TofParseError(line_no, "evidence cite requires path:line or wave <sig> time <n>")
+        _, _, tail = cite.rpartition(":")
+        if not tail.isdigit() or int(tail) < 1:
+            raise TofParseError(line_no, "evidence cite line must be >= 1")
+        return cite, None, None, None, None
+    t.next()
+    signal = _unquote(t.next())
+    t.expect("time")
+    time, time_hi = _parse_time_span(line_no, t.next())
+    phase = None
+    if t.peek() == "phase":
+        t.next()
+        phase = _phase(line_no, t.next())
+    span = str(time) if time_hi is None else f"{time}-{time_hi}"
+    cite = f"wave {signal} time {span}" + ("" if phase is None else f" phase {phase}")
+    return cite, signal, time, time_hi, phase
+
+
+def _build_bind(line_no: int, **fields) -> Bind:
+    try:
+        return Bind(**fields)
+    except ValidationError as exc:
+        raise TofParseError(line_no, _validation_message(exc)) from exc
 
 
 def _parse_hex(line_no: int, token: str) -> int:
@@ -230,8 +282,12 @@ class TofParser:
         # id -> declaring line, for duplicate detection; (line, who, id) references resolved after the body.
         self._declared_ids: dict[str, int] = {}
         self._claim_ids: dict[str, int] = {}
-        self._omitted_ids: set[str] = set()
-        self._id_refs: list[tuple[int, str, str]] = []
+        self._declared_kinds: dict[str, str] = {}
+        self._omitted_refs: set[tuple[str, str]] = set()
+        self._id_refs: list[tuple[int, str, str, str]] = []
+        self._rows: dict[str, list] = {spec.doc_attr: [] for spec in _rows.ROW_SPECS}
+        self._row_index: dict[str, tuple[int, object]] = {}
+        self._open: _PendingRow | _BindParent | None = None
         if subject_kind == "ip":
             ip = IpSnapshot(name=subject_name or "", version=revision)
             soc = SocSnapshot()
@@ -250,32 +306,21 @@ class TofParser:
             if not raw.strip() or raw.lstrip().startswith("#"):
                 continue
 
-            enum_indented = raw.startswith("    ") and not raw.startswith("     ")
-            indented = raw.startswith("  ") and not raw.startswith("   ")
             body_tokens, sources = _split_source(line_no, _lex(line_no, raw.strip()))
             if not body_tokens:
                 continue
             keyword = body_tokens[0]
 
+            if keyword in _rows.CHILD_KEYWORDS:
+                self._attach_child(line_no, raw, keyword, body_tokens, sources)
+                continue
+            self._close_open()
+
             if subject_kind == "fail" and keyword not in _FAIL_STATEMENTS:
                 raise TofParseError(line_no, f"unknown statement '{keyword}'")
 
-            if keyword == "enum":
-                if last_field is None:
-                    raise TofParseError(line_no, "enum statement without a preceding field")
-                if not enum_indented:
-                    raise TofParseError(line_no, "enum statement must be indented four spaces")
-                last_field.enumerations.append(self._parse_enum(line_no, body_tokens, sources))
-                continue
-
-            if keyword == "field":
-                if last_register is None:
-                    raise TofParseError(line_no, "field statement without a preceding register")
-                if not indented:
-                    raise TofParseError(line_no, "field statement must be indented two spaces")
-                field = self._parse_field(line_no, body_tokens, sources)
-                last_register.fields.append(field)
-                last_field = field
+            if keyword in ("enum", "field"):
+                last_field = self._attach_register_child(line_no, raw, body_tokens, sources, last_register, last_field)
                 continue
 
             last_register = None
@@ -287,9 +332,11 @@ class TofParser:
             if isinstance(result, Register):
                 last_register = result
 
+        self._close_open()
         self._apply_pending_aliases(ip, soc)
         binds[:] = _dedupe_binds(binds)
         self._resolve_ids()
+        self._check_rows()
 
         if subject_kind == "ip" and soc is not None and _soc_is_empty(soc):
             soc = None
@@ -310,6 +357,7 @@ class TofParser:
             coverage=self._coverage,
             regviews=self._regviews,
             omitted=self._omitted,
+            **self._rows,
         )
         return self._doc
 
@@ -318,21 +366,175 @@ class TofParser:
         if prior is not None:
             raise TofParseError(line_no, f"duplicate {kind} id '{ident}' (first declared on line {prior})")
         self._declared_ids[ident] = line_no
+        self._declared_kinds[ident] = kind
 
-    def _refer(self, line_no: int, who: str, ident: str) -> None:
-        self._id_refs.append((line_no, who, ident))
+    def _refer(self, line_no: int, who: str, ident: str, ref: str = "evidence") -> None:
+        self._id_refs.append((line_no, who, ident, ref))
 
     def _resolve_ids(self) -> None:
-        """Every evidence reference must land on a declared evidence/coverage/regview id or an omitted row.
+        """Every reference must land on a declared id of an accepted kind, or on an `omitted <kind>:<id>` row.
 
         Not retrieved must never look like does-not-exist: a filtered export lists `omitted evidence:<id>`.
+        Evidence references accept every evidence kind (`evidence`, `coverage`, `regview`, and the analysis rows);
+        `run`, `design`, `read`, and `site` references accept only their own kinds.
         """
-        for line_no, who, ident in self._id_refs:
-            if ident in self._declared_ids or ident in self._omitted_ids:
+        for line_no, who, ident, ref in self._id_refs:
+            kinds = _rows.REF_KINDS[ref]
+            declared = self._declared_kinds.get(ident)
+            if declared in kinds or any((k, ident) in self._omitted_refs for k in kinds):
                 continue
+            if declared is not None:
+                raise TofParseError(
+                    line_no,
+                    f"{who} references {ref} id '{ident}' but line {self._declared_ids[ident]} declares it as {declared}",
+                )
             raise TofParseError(
                 line_no,
-                f"{who} references evidence id '{ident}' that is neither declared nor listed as omitted",
+                f"{who} references {ref} id '{ident}' that is neither declared nor listed as omitted",
+            )
+
+    # ------------------------------------------------------------------ simulation-debug rows
+
+    def _attach_register_child(self, line_no, raw, tokens, sources, register, field) -> Field:
+        """`field` (two spaces) under a `register`, `enum` (four spaces) under a `field`. Returns the current field."""
+        if tokens[0] == "enum":
+            if field is None:
+                raise TofParseError(line_no, "enum statement without a preceding field")
+            if not (raw.startswith("    ") and not raw.startswith("     ")):
+                raise TofParseError(line_no, "enum statement must be indented four spaces")
+            field.enumerations.append(self._parse_enum(line_no, tokens, sources))
+            return field
+        if register is None:
+            raise TofParseError(line_no, "field statement without a preceding register")
+        if not (raw.startswith("  ") and not raw.startswith("   ")):
+            raise TofParseError(line_no, "field statement must be indented two spaces")
+        new_field = self._parse_field(line_no, tokens, sources)
+        register.fields.append(new_field)
+        return new_field
+
+    def _parse_row(self, line_no, tokens, sources, ip, soc, binds, findings):
+        del ip, soc, binds, findings
+        spec = _rows.SPEC_BY_KEYWORD[tokens[0]]
+        if spec.fail_only and self._fail is None:
+            raise TofParseError(line_no, f"{spec.keyword} statement is only valid in a fail document")
+        values = _read_row(line_no, tokens[1:], spec.fields, spec.keyword)
+        self._open = _PendingRow(self, spec, line_no, values, sources)
+
+    def _attach_child(self, line_no: int, raw: str, keyword: str, tokens: list[str], sources) -> None:
+        if self._open is None or not self._open.accepts(keyword):
+            raise TofParseError(line_no, f"{keyword} row must follow a {_CHILD_PARENTS[keyword]} statement")
+        indent = len(raw) - len(raw.lstrip(" "))
+        if indent != 2 or raw[indent] == "\t":
+            raise TofParseError(line_no, f"{keyword} row must be indented two spaces under its {self._open.keyword}")
+        self._open.add(line_no, tokens, sources)
+
+    def _close_open(self) -> None:
+        if self._open is not None:
+            parent, self._open = self._open, None
+            parent.close()
+
+    def _accept_row(self, spec: _rows.RowSpec, model, line_no: int) -> None:
+        ident = getattr(model, _rows.id_attr(spec))
+        self._declare_id(line_no, spec.keyword, ident)
+        self._rows[spec.doc_attr].append(model)
+        self._row_index[ident] = (line_no, model)
+        for f in spec.fields:
+            value = getattr(model, f.attr)
+            if f.ref is not None and value is not None:
+                self._refer(line_no, f"{spec.keyword} {ident} {f.kw}", value, f.ref)
+
+    def _check_rows(self) -> None:
+        """Rules that span rows: hops share their parent's run and never run forward in time; memory writers
+        belong to their read's run, precede its accept, and only ambiguous lanes may list several writers."""
+        for driver in self._rows["drivers"]:
+            self._check_hop(driver)
+        self._check_hop_cycles()
+        self._check_run_windows()
+        for noload in self._rows["noloads"]:
+            self._check_same_run(noload.noload_id, "noload", "site", noload.site, noload.run)
+        lanes: dict[tuple[str, int], list] = {}
+        for write in self._rows["memwrites"]:
+            self._check_writer(write)
+            lanes.setdefault((write.read, write.lane), []).append(write)
+        for (read, lane), writers in lanes.items():
+            if len(writers) > 1 and any(w.state != "ambiguous" for w in writers):
+                offender = next((w for w in writers[1:] if w.state != "ambiguous"), writers[1])
+                line_no = self._row_index[offender.memwrite_id][0]
+                raise TofParseError(
+                    line_no,
+                    f"memwrite repeats lane {lane} of read {read}; only ambiguous lanes may list several writers",
+                )
+
+    def _check_same_run(self, ident: str, keyword: str, label: str, other: str, run: str) -> None:
+        target = self._row_index.get(other)
+        other_run = getattr(target[1], "run", None) if target else None
+        if other_run is not None and other_run != run:
+            line_no = self._row_index[ident][0]
+            raise TofParseError(
+                line_no, f"{keyword} {ident} run '{run}' differs from its {label} {other} run '{other_run}'"
+            )
+
+    def _check_hop(self, driver: DriverFact) -> None:
+        if driver.parent is None:
+            return
+        target = self._row_index.get(driver.parent)
+        if target is None or not isinstance(target[1], DriverFact | TraceFact):
+            return
+        parent = target[1]
+        self._check_same_run(driver.driver_id, "driver", "parent", driver.parent, driver.run)
+        if phase_key(driver.tick, driver.phase) > phase_key(parent.tick, parent.phase):
+            raise TofParseError(
+                self._row_index[driver.driver_id][0],
+                f"driver {driver.driver_id} sample ({driver.phase} {driver.tick}) is later than its parent "
+                f"{driver.parent} ({parent.phase} {parent.tick})",
+            )
+
+    def _check_hop_cycles(self) -> None:
+        """A hop chain is a path back to its root (a trace, a divergence, or evidence); it never loops."""
+        parents = {d.driver_id: d.parent for d in self._rows["drivers"]}
+        for start, parent in parents.items():
+            seen = [start]
+            cur = parent
+            while cur in parents and cur not in seen:
+                seen.append(cur)
+                cur = parents[cur]
+            if cur == start:
+                raise TofParseError(
+                    self._row_index[start][0], f"driver parent chain loops: {' -> '.join([*seen, start])}"
+                )
+
+    def _check_run_windows(self) -> None:
+        """Ticks and spans of a run-scoped row lie inside its run's declared `window`, when the run declares one."""
+        for spec, fields in _RUN_SCOPED:
+            for row in self._rows[spec.doc_attr]:
+                for name, run_field in fields:
+                    self._check_in_window(spec, row, name, getattr(row, run_field))
+
+    def _check_in_window(self, spec: _rows.RowSpec, row, name: str, run_id: str) -> None:
+        value = getattr(row, name)
+        target = self._row_index.get(run_id)
+        window = getattr(target[1], "window", None) if target else None
+        if value is None or window is None:
+            return
+        lo, hi = value if isinstance(value, tuple) else (value, value)
+        if lo < window[0] or hi > window[1]:
+            ident = getattr(row, _rows.id_attr(spec))
+            shown = f"{lo}-{hi}" if isinstance(value, tuple) else str(lo)
+            raise TofParseError(
+                self._row_index[ident][0],
+                f"{spec.keyword} {ident} {name} {shown} lies outside run {run_id} window {window[0]}-{window[1]}",
+            )
+
+    def _check_writer(self, write: MemWriteFact) -> None:
+        self._check_same_run(write.memwrite_id, "memwrite", "read", write.read, write.run)
+        target = self._row_index.get(write.read)
+        if target is None or write.edge_tick is None:
+            return
+        if write.edge_tick > target[1].accept:
+            raise TofParseError(
+                self._row_index[write.memwrite_id][0],
+                f"memwrite {write.memwrite_id} edge_tick {write.edge_tick} is after its read {write.read} "
+                f"accept {target[1].accept}",
             )
 
     def _parse_header(
@@ -439,6 +641,7 @@ class TofParser:
             "coverage": self._parse_coverage,
             "regview": self._parse_regview,
             "omitted": self._parse_omitted,
+            **dict.fromkeys(_rows.SPEC_BY_KEYWORD, self._parse_row),
         }.get(keyword)
 
     def _prov(self, sources: list[Provenance]) -> Provenance:
@@ -1116,9 +1319,19 @@ class TofParser:
         time = _parse_int(line_no, t.next())
         t.expect("value")
         value = _unquote(t.next())
+        run = phase = None
+        if t.peek() == "run":
+            t.next()
+            run = _ref_id(line_no, t.next(), "run")
+            self._refer(line_no, f"wave {signal}", run, "run")
+        if t.peek() == "phase":
+            t.next()
+            phase = _phase(line_no, t.next())
         if t.peek() is not None:
             raise TofParseError(line_no, f"unexpected wave attribute '{t.peek()}'")
-        fail.waves.append(WaveSample(signal=signal, time=time, value=value, source=self._prov(sources)))
+        fail.waves.append(
+            WaveSample(signal=signal, time=time, value=value, run=run, phase=phase, source=self._prov(sources))
+        )
 
     def _parse_ticket(self, line_no, tokens, sources, ip, soc, binds, findings):
         fail = self._require_fail(line_no, "ticket")
@@ -1187,6 +1400,8 @@ class TofParser:
         relation = value = confidence = producer = valid_from = valid_until = None
         trust = BindTrust.CONFIRMED
         evidence_ids: list[str] = []
+        mapping: dict = {}
+        who = f"bind {source_ref} -> {target_ref}"
         t = _Tokens(line_no, tokens=tokens[arrow + 2 :])
         while t.peek() is not None:
             attr = t.next()
@@ -1211,22 +1426,40 @@ class TofParser:
                 evidence_ids.append(eid)
                 self._refer(line_no, f"bind {source_ref} -> {target_ref}", eid)
             else:
-                raise TofParseError(line_no, f"unexpected bind attribute '{attr}'")
-        binds.append(
-            Bind(
-                source=source_ref,
-                target=target_ref,
-                relation=relation,
-                value=value,
-                confidence=confidence,
-                trust=trust,
-                producer=producer,
-                valid_from=valid_from,
-                valid_until=valid_until,
-                evidence_ids=evidence_ids,
-                provenance=sources[0] if sources else None,
-            )
+                self._bind_mapping_attr(line_no, attr, t, who, mapping)
+        bind = _build_bind(
+            line_no,
+            source=source_ref,
+            target=target_ref,
+            relation=relation,
+            value=value,
+            confidence=confidence,
+            trust=trust,
+            producer=producer,
+            valid_from=valid_from,
+            valid_until=valid_until,
+            evidence_ids=evidence_ids,
+            provenance=sources[0] if sources else None,
+            **mapping,
         )
+        binds.append(bind)
+        self._open = _BindParent(binds[-1])
+
+    def _bind_mapping_attr(self, line_no: int, attr: str, t: _Tokens, who: str, mapping: dict) -> None:
+        """`method`, `run`, `observed`: the cross-representation mapping fields. Each may appear once."""
+        if attr not in _BIND_MAPPING_ATTRS:
+            raise TofParseError(line_no, f"unexpected bind attribute '{attr}'")
+        if attr in mapping:
+            raise TofParseError(line_no, f"bind attribute '{attr}' is repeated")
+        if attr == "method":
+            mapping["method"] = _literal(line_no, t.next(), MappingMethod, "mapping method")
+        elif attr == "run":
+            mapping["run"] = _ref_id(line_no, t.next(), "run")
+            self._refer(line_no, who, mapping["run"], "run")
+        else:
+            mapping["observed"] = _read_row(line_no, [t.next()], (_rows.F(None, "v", _rows.SPAN),), "bind observed")[
+                "v"
+            ]
 
     def _node_ref(self, line_no: int, token: str) -> NodeRef:
         if _is_quoted(token):
@@ -1307,21 +1540,8 @@ class TofParser:
         if provenance not in _PROVENANCE:
             raise TofParseError(line_no, f"unknown provenance '{provenance}'")
         t.expect("cite")
-        wave_signal = wave_time = wave_time_hi = None
-        if t.peek() == "wave":
-            t.next()
-            wave_signal = _unquote(t.next())
-            t.expect("time")
-            wave_time, wave_time_hi = _parse_time_span(line_no, t.next())
-            span = str(wave_time) if wave_time_hi is None else f"{wave_time}-{wave_time_hi}"
-            cite = f"wave {wave_signal} time {span}"
-        else:
-            cite = _unquote(t.next())
-            if ":" not in cite:
-                raise TofParseError(line_no, "evidence cite requires path:line or wave <sig> time <n>")
-            _, _, tail = cite.rpartition(":")
-            if not tail.isdigit() or int(tail) < 1:
-                raise TofParseError(line_no, "evidence cite line must be >= 1")
+        cite, wave_signal, wave_time, wave_time_hi, wave_phase = _parse_cite(line_no, t)
+        run = None
         parent = None
         note = ""
         while t.peek() is not None:
@@ -1335,11 +1555,16 @@ class TofParser:
                 self._refer(line_no, f"evidence {evidence_id} parent", parent)
             elif attr == "note":
                 note = _unquote(t.next())
+            elif attr == "run":
+                if run is not None:
+                    raise TofParseError(line_no, "evidence attribute 'run' is repeated")
+                run = _ref_id(line_no, t.next(), "run")
+                self._refer(line_no, f"evidence {evidence_id}", run, "run")
             else:
                 raise TofParseError(line_no, f"unexpected evidence attribute '{attr}'")
         self._declare_id(line_no, "evidence", evidence_id)
-        self._evidence.append(
-            EvidenceFact(
+        try:
+            fact = EvidenceFact(
                 evidence_id=evidence_id,
                 provenance=provenance,
                 cite=cite,
@@ -1347,9 +1572,13 @@ class TofParser:
                 wave_signal=wave_signal,
                 wave_time=wave_time,
                 wave_time_hi=wave_time_hi,
+                wave_phase=wave_phase,
+                run=run,
                 parent=parent,
             )
-        )
+        except ValidationError as exc:
+            raise TofParseError(line_no, _validation_message(exc)) from exc
+        self._evidence.append(fact)
 
     def _parse_coverage(self, line_no, tokens, sources, ip, soc, binds, findings):
         del ip, soc, binds, findings
@@ -1476,8 +1705,7 @@ class TofParser:
             classification = _unquote(t.next())
         if t.peek() is not None:
             raise TofParseError(line_no, f"unexpected omitted attribute '{t.peek()}'")
-        if ref.kind in _EVIDENCE_KINDS:
-            self._omitted_ids.add(ref.name)
+        self._omitted_refs.add((ref.kind, ref.name))
         self._omitted.append(OmittedFact(ref=ref, reason=reason, classification=classification))
 
     def _parse_finding(self, line_no, tokens, sources, ip, soc, binds, findings):
@@ -1548,6 +1776,118 @@ class TofParser:
         )
 
 
+_CHILD_PARENTS = {
+    **{
+        c.keyword: " or ".join(s.keyword for s in _rows.ROW_SPECS if s.child(c.keyword))
+        for s in _rows.ROW_SPECS
+        for c in s.children
+    },
+    "ambiguous": "bind",
+}
+# Run-scoped rows: (spec, ((tick-or-span field, run field), ...)). Checked against the run's declared window.
+_RUN_SCOPED = (
+    (_rows.TRACE, (("tick", "run"),)),
+    (_rows.DRIVER, (("tick", "run"),)),
+    (_rows.NOLOAD, (("edge_tick", "run"),)),
+    (_rows.XCLASS, (("tick", "run"),)),
+    (_rows.MEMREAD, (("tick", "run"), ("accept", "run"))),
+    (_rows.MEMWRITE, (("edge_tick", "run"),)),
+    (_rows.SDFCHECK, (("ref_tick", "run"), ("data_tick", "run"))),
+    (_rows.SDFARC, (("in_tick", "run"), ("out_tick", "run"))),
+    (_rows.QUERY, (("window", "run"),)),
+    (_rows.DIVERGE, (("a_tick", "a"), ("b_tick", "b"), ("a_bounds", "a"), ("b_bounds", "b"))),
+)
+_BIND_MAPPING_ATTRS = frozenset({"method", "run", "observed"})
+_BIND_CANDIDATE_FIELDS = (
+    _rows.F(None, "target", _rows.NODE),
+    _rows.F("confidence", "confidence", _rows.PROBABILITY),
+)
+
+
+def _validation_message(exc: ValidationError) -> str:
+    msg = exc.errors()[0]["msg"]
+    return msg.removeprefix("Value error, ")
+
+
+def _read_row(line_no: int, tokens: list[str], fields, stmt: str) -> dict:
+    try:
+        return _rows.read_fields(_Tokens(line_no, tokens=tokens), fields, stmt)
+    except TofParseError:
+        raise
+    except ValueError as exc:
+        raise TofParseError(line_no, str(exc)) from exc
+
+
+def _one_cite(line_no: int, sources: list[Provenance], stmt: str) -> Provenance | None:
+    if len(sources) > 1:
+        raise TofParseError(line_no, f"{stmt} takes at most one @ path:line cite")
+    if sources and sources[0].line is None:
+        raise TofParseError(line_no, f"{stmt} cite requires path:line")
+    return sources[0] if sources else None
+
+
+def _build(line_no: int, model_cls, values: dict, sources: list[Provenance], stmt: str):
+    try:
+        return model_cls(**values, source=_one_cite(line_no, sources, stmt))
+    except ValidationError as exc:
+        raise TofParseError(line_no, _validation_message(exc)) from exc
+
+
+class _PendingRow:
+    """A parsed parent row waiting for its two-space child rows; built and validated when the next statement starts."""
+
+    def __init__(self, parser: TofParser, spec: _rows.RowSpec, line_no: int, values: dict, sources) -> None:
+        self.parser = parser
+        self.spec = spec
+        self.keyword = spec.keyword
+        self.line_no = line_no
+        self.values = values
+        self.sources = sources
+        self.children: dict[str, list] = {c.keyword: [] for c in spec.children}
+
+    def accepts(self, keyword: str) -> bool:
+        return keyword in self.children
+
+    def add(self, line_no: int, tokens: list[str], sources) -> None:
+        child = self.spec.child(tokens[0])
+        values = _read_row(line_no, tokens[1:], child.fields, child.keyword)
+        self.children[child.keyword].append(_build(line_no, child.model, values, sources, child.keyword))
+
+    def close(self) -> None:
+        values = dict(self.values)
+        for child in self.spec.children:
+            values[child.attr] = self.children[child.keyword]
+        model = _build(self.line_no, self.spec.model, values, self.sources, self.keyword)
+        self.parser._accept_row(self.spec, model, self.line_no)
+
+
+class _BindParent:
+    """`ambiguous` child rows under a bind: targets still in contention for an unresolved mapping."""
+
+    keyword = "bind"
+
+    def __init__(self, bind: Bind) -> None:
+        self.bind = bind
+
+    def accepts(self, keyword: str) -> bool:
+        return keyword == "ambiguous"
+
+    def add(self, line_no: int, tokens: list[str], sources) -> None:
+        if sources:
+            raise TofParseError(line_no, "ambiguous row does not take an @ cite")
+        values = _read_row(line_no, tokens[1:], _BIND_CANDIDATE_FIELDS, "ambiguous")
+        try:
+            self.bind.ambiguous.append(BindCandidate(**values))
+            check_bind_candidates(self.bind)
+        except ValidationError as exc:
+            raise TofParseError(line_no, _validation_message(exc)) from exc
+        except ValueError as exc:
+            raise TofParseError(line_no, str(exc)) from exc
+
+    def close(self) -> None:
+        return None
+
+
 def _soc_is_empty(soc: SocSnapshot) -> bool:
     return not (
         soc.wrapper_ports
@@ -1615,6 +1955,10 @@ def _dedupe_binds(binds: list[Bind]) -> list[Bind]:
             bind.relation,
             bind.value,
             bind.trust,
+            bind.method,
+            bind.run,
+            bind.observed,
+            tuple(str(c.target) for c in bind.ambiguous),
         )
         if key in seen:
             continue

@@ -267,3 +267,17 @@ The pre-change bridge output (`fail … stage sim tool verilator`, untyped `bind
 still parses and is a canonical fixed point; TOF locks this in
 `test_pre_window_bridge_output_still_parses_unchanged`. New fields are optional, so the
 bridge can adopt them one statement at a time.
+
+## 11. Simulation-debug evidence statements (2026-12-01)
+
+`design`, `run`, `diverge`, `trace`, `driver`, `noload`, `xclass`, `memread`, `memwrite`, `sdfcheck`, `sdfarc`,
+`query`, and `measure` are additive in `tapeout 1` (spec: `docs/format.md`, *Simulation-Debug Evidence*). Every
+document the bridge emits today parses and emits byte-identically, so `src/tapeout/tof/bridge.py` needs no change
+to keep working. `TapeoutDocument` gained list fields with empty defaults (`runs`, `drivers`, ...), `WaveSample`
+and `EvidenceFact` gained optional `run`/`phase`, and `Bind` gained optional `method`/`run`/`observed`/`ambiguous`;
+none of them is required on construction.
+
+When the bridge adopts them: analysis-row ids are evidence ids (a `claim ... evidence <driver-id>` resolves), `run`
+ids are not; a hop chain is `driver ... parent <trace-or-previous-hop>`; wave cites can carry `phase pre` and
+`run <id>`. Build rows through the models (they validate row-local rules) and call `tof.validate_document(doc)` to
+run the rules that span rows before writing.

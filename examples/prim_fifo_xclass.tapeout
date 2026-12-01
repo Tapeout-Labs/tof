@@ -1,0 +1,32 @@
+# Hand-written example: per-bit X classification on a public FIFO.
+# Design: lowRISC OpenTitan prim_fifo_sync.sv (Apache-2.0) @ b16f2be75d2f38c62d861208453ed5b81ccf41b0,
+# sha256 of the file below. Line 196 is the pass-through mux
+# `assign rdata_int = (fifo_empty && wvalid_i) ? wdata_i : storage_rdata;` in generate blocks gen_normal_fifo/gen_pass;
+# `storage` (lines 189-191) has no reset, and line 224 asserts `ASSERT_KNOWN_IF(DataKnown_A, rdata_o, rvalid_o)`.
+# SYNTHETIC: the run, the tick, every sampled value, the witnesses, and the solver counts are invented to show the three
+# classes; no simulation or solver produced them.
+
+tapeout 1
+fail prim_fifo_sync.x_rdata revision b16f2be75d2f stage sim tool icarus
+
+design d-fifo view rtl top prim_fifo_sync artifact prim_fifo_sync.sv sha256 2655befe56a70ee672c2f1259a82ef2beb2adf429ed0405bcf26bea7c4de3630 define Width=16
+run r-x capture x.vcd sha256 00000000000000000000000000000000000000000000000000000000000000aa format vcd timescale 1ps window 0-80000 scope tb simulator icarus version 13.0 design d-fifo
+
+# The mux output as the capture records it: bits 7, 3 and 0 are x.
+driver drv-196 run r-x signal tb.u_fifo.gen_normal_fifo.rdata_int slice [15:0] tick 40000 phase at kind assign value 00000000x000x00x check ok @ prim_fifo_sync.sv:196
+  input tb.u_fifo.gen_normal_fifo.fifo_empty role select value x tick 40000 phase at
+  input tb.u_fifo.wdata_i slice [15:0] role data value 00000000x0001001 tick 40000 phase at
+  input tb.u_fifo.gen_normal_fifo.storage_rdata slice [15:0] role data value 00000000x000100x tick 40000 phase at
+
+# Bit 0: a real X. Two assignments to the one cut point give different outputs.
+xclass xc-bit0 run r-x signal tb.u_fifo.gen_normal_fifo.rdata_int slice [15:0] bit 0 tick 40000 phase at class real_x cuts 1 nodes 3 vars 2 seed 1 limits conflicts=100000
+  witness 1 yields 0 assign tb.u_fifo.gen_normal_fifo.storage[0][0]=0,tb.u_fifo.gen_normal_fifo.fifo_empty=0
+  witness 2 yields 1 assign tb.u_fifo.gen_normal_fifo.storage[0][0]=1,tb.u_fifo.gen_normal_fifo.fifo_empty=0
+# Bit 3: the select is x but both mux inputs are 1, so the X is simulator pessimism and the bit is 1.
+xclass xc-bit3 run r-x signal tb.u_fifo.gen_normal_fifo.rdata_int slice [15:0] bit 3 tick 40000 phase at class false_x_pessimism proven 1 cuts 1 nodes 3 vars 1
+# Bit 7: the solver hit its limit; the class stays unknown and says why.
+xclass xc-bit7 run r-x signal tb.u_fifo.gen_normal_fifo.rdata_int slice [15:0] bit 7 tick 40000 phase at class unknown cuts 4 nodes 812 vars 640 limits conflicts=100000 status partial reason conflict_limit
+
+claim c-x0 subject tb.u_fifo.gen_normal_fifo.rdata_int[0] predicate x_is_real value true validity supported revision b16f2be75d2f evidence xc-bit0
+claim c-x3 subject tb.u_fifo.gen_normal_fifo.rdata_int[3] predicate x_is_real value true validity refuted revision b16f2be75d2f evidence xc-bit3
+claim c-x7 subject tb.u_fifo.gen_normal_fifo.rdata_int[7] predicate x_is_real value true validity inconclusive revision b16f2be75d2f evidence xc-bit7

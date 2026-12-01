@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from pydantic import BaseModel
+
+from tof import rows as _rows
 from tof._text import _hex, _quote, _quote_always, _quote_path
 from tof.models import (
     TOF_VERSION,
@@ -389,7 +392,8 @@ def emit_bind(bind: Bind) -> str:
     if bind.value is not None:
         line += f" value {_hex(bind.value)}"
     if bind.confidence is not None:
-        line += f" confidence {bind.confidence:g}"
+        # Mapping binds keep the exact value; legacy binds keep their old `:g` bytes.
+        line += f" confidence {_probability(bind.confidence) if bind.method else f'{bind.confidence:g}'}"
     if bind.trust != BindTrust.CONFIRMED:
         line += f" {bind.trust.value}"
     if bind.producer:
@@ -398,9 +402,33 @@ def emit_bind(bind: Bind) -> str:
         line += f" valid_from {_quote(bind.valid_from)}"
     if bind.valid_until:
         line += f" valid_until {_quote(bind.valid_until)}"
+    line += _emit_bind_mapping(bind)
     for eid in bind.evidence_ids:
         line += f" evidence {eid}"
-    return line + _src(bind.provenance)
+    return line + _src(bind.provenance) + _emit_bind_candidates(bind)
+
+
+def _probability(value: float) -> str:
+    """Shortest text that reads back as the same float (`0.8`, `0.123456789`, `1.0`)."""
+    return repr(value)
+
+
+def _emit_bind_mapping(bind: Bind) -> str:
+    out = f" method {bind.method}" if bind.method else ""
+    if bind.run:
+        out += f" run {bind.run}"
+    if bind.observed is not None:
+        out += f" observed {bind.observed[0]}-{bind.observed[1]}"
+    return out
+
+
+def _emit_bind_candidates(bind: Bind) -> str:
+    out = ""
+    for cand in bind.ambiguous:
+        out += f"\n  ambiguous {cand.target}"
+        if cand.confidence is not None:
+            out += f" confidence {_probability(cand.confidence)}"
+    return out
 
 
 def emit_finding(finding: Finding) -> str:
@@ -524,7 +552,12 @@ def _emit_event(event: Event) -> str:
 
 
 def _emit_wave(wave: WaveSample) -> str:
-    return f"wave {_quote(wave.signal)} time {wave.time} value {_quote(wave.value)}{_src(wave.source)}"
+    line = f"wave {_quote(wave.signal)} time {wave.time} value {_quote(wave.value)}"
+    if wave.run:
+        line += f" run {wave.run}"
+    if wave.phase:
+        line += f" phase {wave.phase}"
+    return line + _src(wave.source)
 
 
 def _emit_ticket(ticket: Ticket) -> str:
@@ -572,6 +605,8 @@ def _emit_claim(claim: ClaimFact) -> str:
 def _emit_evidence(ev: EvidenceFact) -> str:
     cite = ev.wave_cite() or ev.cite
     line = f"evidence {ev.evidence_id} provenance {ev.provenance} cite {cite}"
+    if ev.run:
+        line += f" run {ev.run}"
     if ev.parent:
         line += f" parent {ev.parent}"
     if ev.note:
@@ -621,6 +656,30 @@ def _emit_omitted(row: OmittedFact) -> str:
     return line
 
 
+def emit_row(spec: _rows.RowSpec, model: BaseModel) -> str:
+    """One simulation-debug row and its two-space child rows, in the fixed field order of `spec`."""
+    lines = [" ".join([spec.keyword, *_rows.write_fields(model, spec.fields)]) + _src(model.source)]
+    for child in spec.children:
+        for item in getattr(model, child.attr):
+            lines.append("  " + " ".join([child.keyword, *_rows.write_fields(item, child.fields)]) + _src(item.source))
+    return "\n".join(lines)
+
+
+def _emit_rows(doc: TapeoutDocument, specs: tuple[_rows.RowSpec, ...]) -> list[str]:
+    out: list[str] = []
+    for spec in specs:
+        models = getattr(doc, spec.doc_attr)
+        if models:
+            out.append("")
+            out.extend(emit_row(spec, m) for m in models)
+    return out
+
+
+# Context rows come first; analysis rows follow the existing evidence sections and precede `omitted`/`finding`.
+_CONTEXT_SPECS = (_rows.DESIGN, _rows.RUN)
+_ANALYSIS_SPECS = tuple(s for s in _rows.ROW_SPECS if s not in _CONTEXT_SPECS)
+
+
 def emit_document(doc: TapeoutDocument) -> str:
     if doc.subject_kind == "ip" and doc.ip is not None:
         base = emit_ip(doc.ip, top=doc.top)
@@ -637,6 +696,7 @@ def emit_document(doc: TapeoutDocument) -> str:
         if soc_lines:
             extra.append("")
             extra.extend(soc_lines)
+    extra.extend(_emit_rows(doc, _CONTEXT_SPECS))
     if doc.binds:
         extra.append("")
         extra.extend(emit_bind(b) for b in doc.binds)
@@ -652,6 +712,7 @@ def emit_document(doc: TapeoutDocument) -> str:
     if doc.regviews:
         extra.append("")
         extra.extend(_emit_regview(r) for r in doc.regviews)
+    extra.extend(_emit_rows(doc, _ANALYSIS_SPECS))
     if doc.omitted:
         extra.append("")
         extra.extend(_emit_omitted(o) for o in doc.omitted)
@@ -673,6 +734,7 @@ __all__ = [
     "emit_finding",
     "emit_ip",
     "emit_review",
+    "emit_row",
     "emit_soc",
     "emit_soc_integration_facts",
 ]

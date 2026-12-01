@@ -1,0 +1,22 @@
+# Hand-written example: analog and physical observations as `measure` rows with explicit SI units.
+# Device and rule names are public SkyWater sky130 vocabulary: sky130_fd_pr__nfet_01v8, and periphery rules m1.1
+# (width of metal1) and m1.2 (spacing of metal1 to metal1) from docs/rules/periphery-rules.rst at
+# google/skywater-pdk 7198cf647113f56041e02abf3eb623692820c5e1 (https://github.com/google/skywater-pdk).
+# SYNTHETIC: the block, instance names, every number, every digest, and the corner shift are invented to show each
+# kind's keys; no SPICE, DRC, STA, LVS or extraction run produced them.
+
+tapeout 1
+ip sar_adc revision adc-r3 top sar_adc
+
+# Comparator input pair at two corners; at ss the pair loses headroom.
+measure op-m1-tt kind analog.op subject xcmp.xm1 corner tt region saturation id_a 2.1e-05 vgs_v 0.62 vds_v 0.41 vth_v 0.47 vdsat_v 0.15 gm_siemens 0.00031 headroom ok artifact cmp_tt.raw sha256 00000000000000000000000000000000000000000000000000000000000000d1
+measure op-m1-ss kind analog.op subject xcmp.xm1 corner ss region triode id_a 1.4e-05 vgs_v 0.62 vds_v 0.12 vth_v 0.55 headroom low artifact cmp_ss.raw sha256 00000000000000000000000000000000000000000000000000000000000000d2
+measure shift-vth kind analog.shift subject xcmp.xm1 param vth from tt to ss delta 0.08 unit V
+
+# One comparator decision: the settling error is censored (the window ended first), and the DAC code is sampled.
+measure edge-17 kind ms.edge subject xcmp event latch_rise t_s 1.25e-07 diff_v 0.0004 kickback_v 0.0021 settling_error_v 0.0009 meta_lo_s 1.248e-07 meta_hi_s 1.2502e-07 censored settling_error_v codes dac=1011,trim=01 status partial reason sim_window_ended
+
+measure drc-1 kind layout.drc_cluster subject sar_adc_dac rules m1.1,m1.2 bbox_um 12.4,3.1,15.9,4.8 markers 7 artifact sar_adc.drc.rpt sha256 00000000000000000000000000000000000000000000000000000000000000d3
+measure sta-1 kind sta.path subject sar_logic corner ss endpoint u_sar.code_q[3]/D startpoint u_sar.state_q[1]/CLK slack_s -1.2e-11 cell_delay_s 3.1e-10 net_delay_s 1.4e-10 artifact sta_ss.rpt sha256 00000000000000000000000000000000000000000000000000000000000000d4 @ sar_logic.v:88
+measure lvs-1 kind lvs.mismatch subject vcm_buf type net layout net_17 schematic vcm artifact sar_adc.lvs.rpt sha256 00000000000000000000000000000000000000000000000000000000000000d5
+measure pex-1 kind pex.attribution subject vcm cap_f 2.3e-14 res_ohm 41.5 share 0.62 layer met1 coupled_to clk_s artifact sar_adc.spef sha256 00000000000000000000000000000000000000000000000000000000000000d6
