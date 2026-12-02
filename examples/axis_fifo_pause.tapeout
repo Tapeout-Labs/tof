@@ -1,0 +1,40 @@
+# Hand-written example: the verilog-axis frame FIFO output-pause bug, broken vs fixed.
+# Design: https://github.com/alexforencich/verilog-axis (MIT), rtl/axis_fifo.v.
+#   broken 7823b916bfd298441d5fdabf0b03d0ae8dc210e8, fixed e493c6cdb4fd20939b7b9a613e9ab6fd7395ada2 ("Fix FIFO output pause logic").
+# Checked against rtl/axis_fifo.v at the broken commit: line 507 is `assign m_axis_tvalid = m_axis_tvalid_out && !pause_reg;`,
+# line 529 is `pause_reg <= pause_req;` under `if (FRAME_PAUSE)`, the else of `if (m_axis_tvalid && m_axis_tready)`, and
+# `if (!pause_frame_reg)`, inside `always @(posedge clk)` (line 517). pause_reg and pause_frame_reg are declared in
+# generate block `pause` (line 500), hence `tb.dut.pause.*`. The file's `timescale 1ns / 1ps gives 1ps ticks.
+# The design artifact digests are sha256 of rtl/axis_fifo.v at each commit.
+# Simulation facts (tick 65000, broken 0 / fixed 1 on tb.dut.m_axis_tvalid, window 0-150000, 1 signal compared, the
+# driver inputs, and 3 dropped inactive drivers) come with the fixture; they were not re-simulated for this file.
+# SYNTHETIC: both capture sha256 digests are placeholders (the captures are not in this repo), and each run's window
+# is set equal to the compared window.
+
+tapeout 1
+fail axis_fifo.frame_pause revision 7823b916bfd2 stage sim
+
+design d-broken view rtl top axis_fifo artifact rtl/axis_fifo.v sha256 7d1ea178349654c92f2ac4823620004abe067b37f9fbd09fcff97fe00db6e19c
+design d-fixed view rtl top axis_fifo artifact rtl/axis_fifo.v sha256 cb7d05672272356af90f5217400ce868b299ddcc4d837a2394fb7d5155400dc9
+
+run r-broken capture broken.vcd sha256 0000000000000000000000000000000000000000000000000000000000000001 format vcd timescale 1ps window 0-150000 scope tb design d-broken
+run r-fixed capture fixed.vcd sha256 0000000000000000000000000000000000000000000000000000000000000002 format vcd timescale 1ps window 0-150000 scope tb design d-fixed
+
+# First divergence: same stimulus, tvalid drops in the broken run while the fixed run holds it.
+diverge dv-tvalid a r-broken b r-fixed align tick signal tb.dut.m_axis_tvalid tick 65000 a_value 0 b_value 1 result differs window 0-150000 a_bounds 0-150000 b_bounds 0-150000 signal_count 1
+
+# Hop 1: why tvalid is 0 at 65000 in the broken run. The recorded value agrees with the assignment's evaluation.
+driver drv-507 run r-broken signal tb.dut.m_axis_tvalid tick 65000 phase at kind assign value 0 check ok parent dv-tvalid @ rtl/axis_fifo.v:507
+  input tb.dut.m_axis_tvalid_out role data value 1 tick 65000 phase at
+  input tb.dut.pause.pause_reg role enable value 1 tick 65000 phase at
+
+# Hop 2: why pause_reg is 1. It loaded pause_req on the edge at 65000 while tvalid was up and tready was not:
+# valid is dropped mid-handshake. Inputs are sampled strictly before the edge.
+driver drv-529 run r-broken signal tb.dut.pause.pause_reg tick 65000 phase at kind always_ff value 1 check ok clock tb.dut.clk edge posedge dropped 3 parent drv-507 @ rtl/axis_fifo.v:529
+  input tb.dut.pause_req role data value 1 tick 65000 phase pre
+  input tb.dut.m_axis_tvalid role enable value 1 tick 65000 phase pre
+  input tb.dut.m_axis_tready role enable value 0 tick 65000 phase pre
+  input tb.dut.pause.pause_frame_reg role enable value 0 tick 65000 phase pre
+  guard 0 text "FRAME_PAUSE && !(m_axis_tvalid && m_axis_tready) && !pause_frame_reg" truth true
+
+claim c-owner subject tb.dut.pause.pause_reg predicate drops_tvalid_before_handshake value true validity supported revision 7823b916bfd2 evidence dv-tvalid evidence drv-507 evidence drv-529

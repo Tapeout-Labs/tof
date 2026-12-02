@@ -89,8 +89,8 @@ bind field:dma_regs.CONTROL.EN -> define:DMA_CONTROL_EN_MASK value 0x00000001 co
 bind register:dma_regs.CONTROL -> define:DMA_CONTROL_OFFSET value 0x00000000 confirmed
 bind interrupt:completion_irq_o -> signal:plic_irq_7 confidence 0.95 proposed
 
-finding REG-001 confirmed blocking "CONTROL.MODE reset changed" before 0x0 after 0x2 register dma_regs.CONTROL field MODE offset 0x00000000 @ dma.rdl:18
-finding REG-002 confirmed blocking "STATUS register relocated" before 0x10 after 0x14 register dma_regs.STATUS offset 0x00000010 offset_after 0x00000014 @ dma.rdl:37
-finding PORT-001 confirmed blocking "data_o width changed: 32 -> 64" port data_o @ rtl/dma_top.sv:9
-finding FW-001 proposed warning "Stale firmware define" register dma_regs.STATUS confidence 0.85 reasons value_collision_ambiguity desc "DMA_STATUS_OFFSET (0x10) no longer matches register offset (0x14)" @ fw/dma_regs.h:16
-finding IRQ-001 proposed warning "Interrupt rename: done_int -> completion_irq_o" confidence 0.98 reasons agent_proposed @ rtl/dma_top.sv:12
+finding REG-001 blocking "CONTROL.MODE reset changed" before 0x0 after 0x2 register dma_regs.CONTROL field MODE offset 0x00000000 @ dma.rdl:18
+finding REG-002 blocking "STATUS register relocated" before 0x10 after 0x14 register dma_regs.STATUS offset 0x00000010 offset_after 0x00000014 @ dma.rdl:37
+finding PORT-001 blocking "data_o width changed: 32 -> 64" port data_o @ rtl/dma_top.sv:9
+finding FW-001 warning "Stale firmware define" register dma_regs.STATUS confidence 0.85 reasons value_collision_ambiguity desc "DMA_STATUS_OFFSET (0x10) no longer matches register offset (0x14)" @ fw/dma_regs.h:16
+finding IRQ-001 warning "Interrupt rename: done_int -> completion_irq_o" confidence 0.98 reasons agent_proposed @ rtl/dma_top.sv:12

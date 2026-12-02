@@ -1,0 +1,23 @@
+# Hand-written example: SDF timing checks and propagation arcs from a gate-level run.
+# Cell and pin names are public SkyWater sky130 standard cells (sky130_fd_sc_hd__dfxtp_1: D, CLK, Q;
+# sky130_fd_sc_hd__nand2_1: A, B, Y). See https://github.com/google/skywater-pdk.
+# SYNTHETIC: the netlist, every digest, the instance names, ticks, separations, limits and delays are
+# invented to show pass, violation, and unchecked. Ticks are 1ps; separations are in the row's `unit`.
+
+tapeout 1
+fail core.gls_hold revision gls-r1 stage sim tool icarus
+
+design d-gls view netlist top core artifact core.nl.v sha256 00000000000000000000000000000000000000000000000000000000000000c1 celllib sky130_fd_sc_hd.v sha256 00000000000000000000000000000000000000000000000000000000000000c2
+run r-gls capture gls.vcd sha256 00000000000000000000000000000000000000000000000000000000000000c3 format vcd timescale 1ps window 0-500000 scope tb design d-gls
+
+# Setup met: data arrived 390ps before the clock edge against a 120ps limit. slack = separation - limit.
+sdfcheck sc-setup run r-gls check setup instance tb.dut._1234_ pin D ref_pin CLK ref_tick 100000 data_tick 99610 separation 0.39 limit 0.12 slack 0.27 unit ns corner typ sdf core.sdf sha256 00000000000000000000000000000000000000000000000000000000000000c4 result pass
+# Hold violated: data changed 10ps after the edge against a 50ps hold limit.
+sdfcheck sc-hold run r-gls check hold instance tb.dut._1234_ pin D ref_pin CLK ref_tick 200000 data_tick 200010 separation 0.01 limit 0.05 slack -0.04 unit ns corner typ sdf core.sdf sha256 00000000000000000000000000000000000000000000000000000000000000c4 result violation
+# Unchecked is not a pass: the SDF carries no WIDTH check for this instance.
+sdfcheck sc-width run r-gls check width instance tb.dut._1234_ pin CLK ref_tick 300000 data_tick 302500 limit 0.4 unit ns corner typ sdf core.sdf sha256 00000000000000000000000000000000000000000000000000000000000000c4 result unchecked reason no_width_check_in_sdf
+
+sdfarc sa-nand run r-gls instance tb.dut._0567_ from A to Y edge posedge in_tick 100000 out_tick 100087 delay 0.087 observed 0.087 unit ns corner typ sdf core.sdf sha256 00000000000000000000000000000000000000000000000000000000000000c4 result ok
+sdfarc sa-nand-b run r-gls instance tb.dut._0567_ from B to Y in_tick 150000 delay 0.091 unit ns corner typ sdf core.sdf sha256 00000000000000000000000000000000000000000000000000000000000000c4 result unchecked reason output_glitch_filtered
+
+claim c-hold subject tb.dut._1234_ predicate hold_met value false validity refuted revision gls-r1 evidence sc-hold

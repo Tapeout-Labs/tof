@@ -1,0 +1,56 @@
+# Hand-written example: coverage as scoped evidence, not a parallel ontology.
+# Every number is the MEASURED Verilator 5.050 baseline of the vendored upstream
+# picorv32 testbench (YosysHQ/picorv32 @ a473fc8fca393771d83b0ffcf0b14db3393339d8,
+# defines COMPRESSED_ISA, annotate_min 1) as Tapeout's coverage fixture records it:
+# picorv32.v line 167/180, toggle 6933/8630, branch 400/474, expr 656/804, 37 lines
+# with no hit. sha256 digests are of the vendored files. A baseline, never a target.
+
+tapeout 1
+ip picorv32 revision 0836050971b3 top picorv32
+
+coverage cov-up tool verilator version 5.050 testbench testbench.v revision 0836050971b3 file picorv32.v line 167/180 toggle 6933/8630 branch 400/474 expr 656/804 artifact picorv32.v sha256 0836050971b3c6cdd28ac3b1e5719a67fb645161912bef1e472e63995ceb0622 artifact testbench.v sha256 eb32235dabffc2e2c4f6bb631066d96048a0bf80dc0cb57186fd1f7e9e572be4 artifact testbench_cov.cc sha256 c9055c322918cd6d7fdcc0452a012373a4e7234a356ef2fb26274b2ed5c165cc artifact firmware.hex sha256 ef642da74eba8c3a59cb9eb362f769095de804207efca905159a110d458d1161 @ coverage.dat:1
+
+# Uncovered sites are ordinary evidence rows whose parent is the coverage observation.
+evidence cov-up-uncov-208 provenance deterministic_observation cite picorv32.v:208 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-209 provenance deterministic_observation cite picorv32.v:209 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-333 provenance deterministic_observation cite picorv32.v:333 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-334 provenance deterministic_observation cite picorv32.v:334 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-335 provenance deterministic_observation cite picorv32.v:335 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1280 provenance deterministic_observation cite picorv32.v:1280 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1281 provenance deterministic_observation cite picorv32.v:1281 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1282 provenance deterministic_observation cite picorv32.v:1282 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1283 provenance deterministic_observation cite picorv32.v:1283 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1631 provenance deterministic_observation cite picorv32.v:1631 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1632 provenance deterministic_observation cite picorv32.v:1632 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1635 provenance deterministic_observation cite picorv32.v:1635 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1636 provenance deterministic_observation cite picorv32.v:1636 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1759 provenance deterministic_observation cite picorv32.v:1759 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1761 provenance deterministic_observation cite picorv32.v:1761 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1762 provenance deterministic_observation cite picorv32.v:1762 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1763 provenance deterministic_observation cite picorv32.v:1763 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1764 provenance deterministic_observation cite picorv32.v:1764 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1767 provenance deterministic_observation cite picorv32.v:1767 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1768 provenance deterministic_observation cite picorv32.v:1768 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1769 provenance deterministic_observation cite picorv32.v:1769 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1770 provenance deterministic_observation cite picorv32.v:1770 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1771 provenance deterministic_observation cite picorv32.v:1771 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1772 provenance deterministic_observation cite picorv32.v:1772 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1773 provenance deterministic_observation cite picorv32.v:1773 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1774 provenance deterministic_observation cite picorv32.v:1774 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1775 provenance deterministic_observation cite picorv32.v:1775 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1787 provenance deterministic_observation cite picorv32.v:1787 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1788 provenance deterministic_observation cite picorv32.v:1788 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1789 provenance deterministic_observation cite picorv32.v:1789 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1791 provenance deterministic_observation cite picorv32.v:1791 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1792 provenance deterministic_observation cite picorv32.v:1792 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1794 provenance deterministic_observation cite picorv32.v:1794 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1800 provenance deterministic_observation cite picorv32.v:1800 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1807 provenance deterministic_observation cite picorv32.v:1807 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1808 provenance deterministic_observation cite picorv32.v:1808 parent cov-up note "line points count < 1 under testbench.v"
+evidence cov-up-uncov-1809 provenance deterministic_observation cite picorv32.v:1809 parent cov-up note "line points count < 1 under testbench.v"
+
+# Coverage is evidence about exercised behaviour, not proof the specification is right.
+claim cov-up-line subject picorv32.v predicate verilator_line_points_hit value 167/180 validity supported scope "testbench=upstream verilator=5.050 annotate_min=1" revision 0836050971b3 producer coverage evidence cov-up
+claim cov-up-toggle subject picorv32.v predicate verilator_toggle_points_hit value 6933/8630 validity supported scope "testbench=upstream verilator=5.050 annotate_min=1" revision 0836050971b3 producer coverage evidence cov-up
+claim cov-up-branch subject picorv32.v predicate verilator_branch_points_hit value 400/474 validity supported scope "testbench=upstream verilator=5.050 annotate_min=1" revision 0836050971b3 producer coverage evidence cov-up
+claim cov-up-expr subject picorv32.v predicate verilator_expr_points_hit value 656/804 validity supported scope "testbench=upstream verilator=5.050 annotate_min=1" revision 0836050971b3 producer coverage evidence cov-up

@@ -1,0 +1,22 @@
+# Hand-written example: golden SystemRDL register vs a firmware use site.
+# Literals are Tapeout's caliptra_sha256_reg fixture as `tapeout registers` records it:
+# chipsalliance/caliptra-rtl sha256_reg.rdl @ 86d09682492176a1f8fd1732e469bc2d309453a3
+# (SHA256_CTRL @0x10, INIT at bit 0; sha256 b925e684da82429f2e3428dbd0daa520b4eb7c276a0f534d55860b2dd751d392)
+# against the fixture's SYNTHETIC harness/sha256_fw.c (store at 0x14, bit 1) and SYNTHETIC
+# harness/sha256_regs_mismatch.h (0x14, INIT_LOW 1). The RDL is the source; headers and
+# firmware are consumers. Composed by hand from those facts; not one tool run's receipt.
+
+tapeout 1
+ip sha256_reg revision b925e684da82
+
+# The golden view is the only row marked golden. Both source lines are cited: the register
+# line carries the offset, the field line carries the bit.
+regview e-rdl-ctrl view rdl golden register SHA256_CTRL field INIT offset 0x00000010 bit 0 @ sha256_reg.rdl:95 @ sha256_reg.rdl:77
+regview e-syn-ctrl view header register SHA256_CTRL field INIT offset 0x00000014 bit 1 @ sha256_regs_mismatch.h:5 @ sha256_regs_mismatch.h:6
+regview e-fw-ctrl view firmware register SHA256_CTRL field INIT offset 0x00000014 bit 1 access write @ sha256_fw.c:12
+
+# Same-name rows in two views are a heuristic match until the numbers agree; they do not.
+bind rdl:SHA256_CTRL -> header:SHA256_CTRL relation heuristically_matches proposed producer systemrdl valid_from b925e684da82 evidence e-rdl-ctrl evidence e-syn-ctrl
+bind rdl:SHA256_CTRL -> firmware:SHA256_CTRL relation heuristically_matches proposed producer firmware valid_from b925e684da82 evidence e-rdl-ctrl evidence e-fw-ctrl
+
+claim c-reg-mismatch subject SHA256_CTRL predicate offset_and_lsb_match_golden_rdl value false validity refuted revision b925e684da82 producer registers evidence e-rdl-ctrl evidence e-syn-ctrl evidence e-fw-ctrl

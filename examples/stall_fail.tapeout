@@ -1,0 +1,37 @@
+# Hand-written example of the engineering-state statements on a fail subject.
+# Literals are the facts Tapeout's `investigate` records for its fixture
+# opentitan_prim_fifo_sync/bundles/dut_bug (lowRISC OpenTitan prim_fifo_sync
+# @ b16f2be75d2f38c62d861208453ed5b81ccf41b0; SYNTHETIC stall_inject.sv wrapper):
+# first divergence rdata_o@25-35 (0xa5 -> 0x5a while rvalid && !rready), injected
+# source stall_inject.sv:40, detection site tb.sv:31. Composed by hand from those
+# facts; not one tool run's receipt.
+
+tapeout 1
+fail stall_tb.dut_bug revision b16f2be75d2f stage sim tool verilator
+
+wave stall_tb.u_dut.rdata_o time 25 value 0xa5 @ wave.vcd
+wave stall_tb.u_dut.rdata_o time 35 value 0x5a @ wave.vcd
+file sim.txt fileset fail
+file wave.vcd fileset fail
+file stall_inject.sv fileset fail
+file tb.sv fileset fail
+ext vendor tapeout key run.id value ot-hops
+
+# Hops. `parent` is the hop each site was reached from: first divergence -> source -> detection.
+# The wave cite is a closed window on the run's time base; `time 25` alone would drop the window.
+evidence e-div provenance deterministic_observation cite wave stall_tb.u_dut.rdata_o time 25-35 note "rdata_o 0xa5 -> 0x5a while rvalid && !rready"
+evidence e-wave provenance deterministic_observation cite stall_inject.sv:40 parent e-div note "rdata_o 0xa5 -> 0x5a while rvalid && !rready"
+evidence e-det provenance deterministic_observation cite tb.sv:31 parent e-wave note "detection site, not owner"
+
+# One claim per hop, scoped to the hop role and the run that produced it.
+claim ot-hops-h-div subject causal predicate first_divergence value "stall_tb.u_dut.rdata_o@25-35" validity supported scope hop:first_divergence revision ot-hops producer investigate evidence e-div
+claim ot-hops-h-src subject causal predicate source value stall_inject.sv:40 validity supported scope hop:source revision ot-hops producer investigate evidence e-wave
+claim ot-hops-h-det subject causal predicate detection value tb.sv:31 validity supported scope hop:detection revision ot-hops producer investigate evidence e-det
+claim ot-hops-claim subject failure predicate ownership value rtl_dut validity supported ownership rtl_dut scope bundle:dut_bug revision b16f2be75d2f producer investigate evidence e-wave
+
+# The same hops as typed edges: each later hop is derived_from the one before it.
+bind evidence:e-wave -> evidence:e-div relation derived_from exact producer investigate valid_from b16f2be75d2f evidence e-wave
+bind evidence:e-det -> evidence:e-wave relation derived_from exact producer investigate valid_from b16f2be75d2f evidence e-det
+
+# What a policy-filtered export left out. The reader sees that e-log exists and why it is absent.
+omitted evidence:e-log reason policy classification restricted
